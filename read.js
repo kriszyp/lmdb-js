@@ -215,9 +215,11 @@ export function addReadMethods(
 				);
 			} catch (error) {
 				// such as an oversized key: no read was queued, and close() waits for this count
-				if (txn.done) txn.done();
-				else txn.refCount--;
 				outstandingReads--;
+				try {
+					if (txn.done) txn.done();
+					else txn.refCount--;
+				} catch (releaseError) {}
 				throw error;
 			}
 			if (address) {
@@ -673,7 +675,7 @@ export function addReadMethods(
 							(txn.renewingCursors || (txn.renewingCursors = new Set())).add(cursor);
 						}
 					} catch (error) {
-						if (cursor) {
+						if (cursor && env.address) {
 							try {
 								cursor.close();
 							} catch (error) {}
@@ -777,12 +779,12 @@ export function addReadMethods(
 						try {
 							iterable.onDone();
 						} finally {
-							if (!env.address) cursor = null;
+							if (closing && !env.address) cursor = null;
 						}
 						if (!cursor) return;
 					}
 					// ending a txn closes its cursors, and env.close() frees both
-					if (txn.isDone || !env.address) {
+					if (txn.isDone || (closing && !env.address)) {
 						cursor = null;
 						return;
 					}

@@ -2701,6 +2701,18 @@ describe('lmdb-js', function () {
 			failed.should.equal(true);
 			await db.close();
 		});
+		it('does not hang close() when releasing a failed async read throws', async function () {
+			let db = await openWithData('closing-failed-read-release');
+			await db.put('moved', 1);
+			let txn = db.useReadTransaction();
+			await db.put('moved', 2);
+			db.get(1);
+			txn.done();
+			try {
+				await db.getAsync('x'.repeat(5000), { transaction: txn });
+			} catch (error) {}
+			await db.close();
+		});
 		it('fails a reused cursor whose read txn ended before its first step', async function () {
 			let root = await openWithData('ended-txn-reused-cursor', { maxDbs: 2 });
 			for (let _ of root.getRange({}));
