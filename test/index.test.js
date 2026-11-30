@@ -2658,11 +2658,13 @@ describe('lmdb-js', function () {
 			writer.put(1, 'v1');
 			await writer.flushed;
 			let closeOnEncode = false;
+			let encoded = 0;
 			let db = open({
 				path: dbPath,
 				compression: false,
 				keyEncoder: {
 					writeKey(key, target, start) {
+						encoded++;
 						if (closeOnEncode) {
 							closeOnEncode = false;
 							db.close();
@@ -2679,6 +2681,13 @@ describe('lmdb-js', function () {
 			);
 			error.message.should.equal('Can not read from a closed database');
 			db.status.should.equal('closed');
+			let encodedBefore = encoded;
+			error = await db.prefetch([3]).then(
+				() => null,
+				(error) => error,
+			);
+			error.message.should.equal('Can not read from a closed database');
+			encoded.should.equal(encodedBefore);
 			await writer.close();
 		});
 		it('does not hang close() after an async read fails to queue', async function () {

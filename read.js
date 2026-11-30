@@ -69,6 +69,13 @@ export function addReadMethods(
 			`Can not read from a ${env.address ? 'closing' : 'closed'} database`,
 		);
 	}
+	// a prefetch only warms pages, so one started once close() begins is skipped rather than
+	// extending the drain
+	function skipPrefetch(callback) {
+		let error = env.address ? null : closedError();
+		if (callback) return callback(error);
+		return error ? Promise.reject(error) : Promise.resolve();
+	}
 	function iterationError(rc) {
 		if (!env.address) throw closedError();
 		lmdbError(rc);
@@ -1004,6 +1011,7 @@ export function addReadMethods(
 					return;
 				} else return Promise.resolve();
 			}
+			if (closing) return skipPrefetch(callback);
 			let buffers = [];
 			let startPosition;
 			let bufferHolder = {};
@@ -1034,13 +1042,7 @@ export function addReadMethods(
 			}
 			saveKey(undefined, this.writeKey, bufferHolder, maxKeySize);
 			saveReferenceToBuffer();
-			// after encoding, which can run code that closes the env. A prefetch only warms pages, so one
-			// started once close() begins is skipped rather than extending the drain
-			if (closing) {
-				let error = env.address ? null : closedError();
-				if (callback) return callback(error);
-				return error ? Promise.reject(error) : Promise.resolve();
-			}
+			if (closing) return skipPrefetch(callback); // a key encoder can call close()
 			outstandingReads++;
 			prefetch(this.dbAddress, startPosition, (error) => {
 				outstandingReads--;
