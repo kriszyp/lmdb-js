@@ -2679,6 +2679,26 @@ describe('lmdb-js', function () {
 			Array.from(db.getKeys({ start: 0, end: 20 })).length.should.equal(20);
 			await db.close();
 		});
+		it('releases a range once when its onDone returns it again', async function () {
+			let db = await openWithData('nested-return');
+			let txn = db.useReadTransaction();
+			let range = db.getRange({});
+			let iterator;
+			let calls = 0;
+			range.onDone = () => {
+				if (calls++ === 0) iterator.return();
+			};
+			iterator = range[Symbol.iterator]();
+			iterator.next();
+			let refCount = txn.refCount;
+			iterator.return();
+			txn.refCount.should.equal(refCount - 1);
+			txn.done();
+			expect(() => db.getCount({ end: 'x'.repeat(5000) })).to.throw();
+			await delay(5);
+			Array.from(db.getKeys({ start: 0, end: 20 })).length.should.equal(20);
+			await db.close();
+		});
 		it('finishes a range whose first step comes after close', async function () {
 			let db = await openWithData('closing-before-first-step');
 			let range = db.getRange({});

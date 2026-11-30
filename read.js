@@ -678,9 +678,13 @@ export function addReadMethods(
 				resetCursor();
 				if (options.onlyCount) {
 					flags |= 0x1000;
-					let count = position(options.offset);
+					let count;
+					try {
+						count = position(options.offset);
+					} finally {
+						finishCursor();
+					}
 					if (count < 0) lmdbError(count);
-					finishCursor();
 					return count;
 				}
 				function position(offset) {
@@ -767,18 +771,17 @@ export function addReadMethods(
 				// ending clears the renewal id too, so a finished snapshot: false range stays finished;
 				// resetCursor finishes without it to renew
 				function finishCursor(ending) {
-					let onDoneError;
+					let onDoneThrew, onDoneError;
 					// a txn released while the env is open has closed its cursors
 					if (cursor && !(txn.isDone && env.address)) {
-						if (iterable.onDone) {
-							try {
-								iterable.onDone();
-							} catch (error) {
-								onDoneError = error;
-							}
+						try {
+							if (iterable.onDone) iterable.onDone();
+						} catch (error) {
+							onDoneThrew = true;
+							onDoneError = error;
 						}
-						// env.close(), possibly called by onDone, freed the txn and its cursors
-						if (!closing || env.address) {
+						// onDone may have finished this range itself, or env.close() freed the txn and its cursors
+						if (cursor && (!closing || env.address)) {
 							if (cursorRenewId) {
 								txn.renewingRefCount--;
 								txn.renewingCursors?.delete(cursor);
@@ -814,7 +817,7 @@ export function addReadMethods(
 					cursor = null;
 					if (ending) cursorRenewId = 0;
 					// only once finished: a cursor left behind could be stepped after its txn is freed
-					if (onDoneError) throw onDoneError;
+					if (onDoneThrew) throw onDoneError;
 				}
 				return {
 					next() {
