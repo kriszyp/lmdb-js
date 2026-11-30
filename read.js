@@ -764,18 +764,20 @@ export function addReadMethods(
 
 				function finishCursor() {
 					if (!cursor) return;
-					// a txn released while the env is open has closed its cursors
-					if (txn.isDone && env.address) {
+					if (iterable.onDone && !(txn.isDone && env.address)) {
+						// onDone may finish this range itself, or close the env
+						try {
+							iterable.onDone();
+						} finally {
+							if (!env.address) cursor = null;
+						}
+						if (!cursor) return;
+					}
+					// ending a txn closes its cursors, and env.close() frees both
+					if (txn.isDone || !env.address) {
 						cursor = null;
 						return;
 					}
-					try {
-						if (iterable.onDone) iterable.onDone();
-					} finally {
-						// env.close(), possibly called by onDone, freed the txn and its cursors
-						if (closing && !env.address) cursor = null;
-					}
-					if (!cursor) return; // or onDone finished this range itself
 					if (cursorRenewId) {
 						txn.renewingRefCount--;
 						txn.renewingCursors?.delete(cursor);
@@ -824,7 +826,7 @@ export function addReadMethods(
 							keySize = position(options.offset);
 						} else keySize = iterate(cursorAddress);
 						if (keySize <= 0 || count++ >= limit) {
-							// before raising: a failed cursor renew used to end the range quietly, releasing it
+							// before raising: for...of does not call return() when next() throws
 							finishCursor();
 							if (keySize < -30700 && keySize !== -30798)
 								iterationError(keySize);
@@ -1152,7 +1154,7 @@ export function addReadMethods(
 		// lmdb native read/call so as to avoid an extra native call
 		readTxnRenewed = setTimeout(resetReadTxn, 0);
 		store.emit('begin-transaction');
-		if (closing) throw closedError(); // a listener closed the env
+		if (closing) throw closedError(); // begin-transaction listeners can call close()
 		return readTxn;
 	}
 	function resetReadTxn() {
