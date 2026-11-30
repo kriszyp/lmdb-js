@@ -215,7 +215,8 @@ export function addReadMethods(
 				);
 			} catch (error) {
 				// such as an oversized key: no read was queued, and close() waits for this count
-				txn.refCount--;
+				if (txn.done) txn.done();
+				else txn.refCount--;
 				outstandingReads--;
 				throw error;
 			}
