@@ -69,6 +69,10 @@ export function addReadMethods(
 			`Can not read from a ${env.address ? 'closing' : 'closed'} database`,
 		);
 	}
+	function iterationError(rc) {
+		if (!env.address) throw closedError();
+		lmdbError(rc);
+	}
 	// mdb_cursor_close reads the cursor's txn (and, when remapping, its pages), so a parked cursor is
 	// closed before its read txn is orphaned or freed, or reset under remapping
 	const parkedCursorDbs = new Set();
@@ -646,6 +650,7 @@ export function addReadMethods(
 							db.availableCursor = null;
 							flags |= 0x2000;
 						} else {
+							flags &= ~0x2000; // a new cursor is already on its txn
 							cursor = new Cursor(db, txnAddress || 0);
 						}
 						cursorAddress = cursor.address;
@@ -665,6 +670,7 @@ export function addReadMethods(
 							try {
 								cursor.close();
 							} catch (error) {}
+							cursor = null;
 						}
 						throw error;
 					}
@@ -811,6 +817,8 @@ export function addReadMethods(
 							if (flags & 0x10000) flags = flags & ~0x10000; // turn off exclusive start when repositioning
 							resetCursor();
 							keySize = position(0);
+							if (keySize < -30700 && keySize !== -30798)
+								iterationError(keySize);
 						}
 						if (!cursor) {
 							return ITERATOR_DONE;
@@ -820,10 +828,8 @@ export function addReadMethods(
 							keySize = position(options.offset);
 						} else keySize = iterate(cursorAddress);
 						if (keySize <= 0 || count++ >= limit) {
-							if (keySize < -30700 && keySize !== -30798) {
-								if (!env.address) throw closedError();
-								lmdbError(keySize);
-							}
+							if (keySize < -30700 && keySize !== -30798)
+								iterationError(keySize);
 							finishCursor();
 							return ITERATOR_DONE;
 						}

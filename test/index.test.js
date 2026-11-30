@@ -2632,6 +2632,22 @@ describe('lmdb-js', function () {
 			iterator.return();
 			await db.close();
 		});
+		it('repositions a resumed snapshot: false range inside a write transaction', async function () {
+			let db = await openWithData('renewing-range-write-txn');
+			for (let _ of db.getRange({}));
+			let iterator = db
+				.getRange({ snapshot: false, start: 2, end: 6 })
+				[Symbol.iterator]();
+			iterator.next().value.key.should.equal(2);
+			await delay(5);
+			let keys = db.transactionSync(() => {
+				let keys = [iterator.next().value.key, iterator.next().value.key];
+				iterator.return();
+				return keys;
+			});
+			keys.should.deep.equal([3, 4]);
+			await db.close();
+		});
 		it('does not hang close() after an async read fails to queue', async function () {
 			let db = await openWithData('closing-async-read-failure');
 			let failed = false;
