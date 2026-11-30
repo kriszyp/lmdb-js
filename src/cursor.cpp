@@ -135,15 +135,10 @@ int32_t CursorWrap::doPosition(uint32_t offset, uint32_t keySize, uint64_t endKe
 		return MDB_BAD_TXN;
 	}
 	if (flags & RENEW_CURSOR) { // TODO: check the txn_id to determine if we need to renew
-		// with no current read txn, renewing fails with EINVAL, which would read as an empty range
-		if (!(txn = dw->ew->getReadTxn()))
+		rc = mdb_cursor_renew(txn = dw->ew->getReadTxn(), cursor);
+		// such as EINVAL with no read txn or with a write txn: an error code above -30700 reads as an empty range
+		if (rc)
 			return MDB_BAD_TXN;
-		rc = mdb_cursor_renew(txn, cursor);
-		if (rc) {
-			if (rc > 0)
-				rc = -rc;
-			return rc;
-		}
 	}
 	if (endKeyAddress) {
 		uint32_t* keyBuffer = (uint32_t*) endKeyAddress;

@@ -765,12 +765,13 @@ export function addReadMethods(
 						cursor = null;
 						return;
 					}
-					if (iterable.onDone) iterable.onDone();
-					// env.close(), possibly called by onDone, freed the txn and its cursors
-					if (!env.address) {
-						cursor = null;
-						return;
+					try {
+						if (iterable.onDone) iterable.onDone();
+					} finally {
+						// env.close(), possibly called by onDone, freed the txn and its cursors
+						if (closing && !env.address) cursor = null;
 					}
+					if (!cursor) return;
 					if (cursorRenewId) {
 						txn.renewingRefCount--;
 						txn.renewingCursors?.delete(cursor);
@@ -934,7 +935,7 @@ export function addReadMethods(
 							(callback = (error, results) =>
 								error ? reject(error) : resolve(results)),
 					);
-			if (closing) {
+			if (closing && keys?.length) {
 				callback(closedError());
 				return promise;
 			}
@@ -1189,23 +1190,21 @@ export function makeReusableBuffer(size) {
 
 Txn.prototype.done = function () {
 	this.refCount--;
-	// env.close() freed this orphan and its cursors
-	if (this.notCurrent && !this.env.address) this.isDone = true;
-	else if (this.refCount === 0 && this.notCurrent) {
+	if (this.refCount < 0)
+		throw new Error('Can not finish a transaction more times than it was used');
+	if (!this.notCurrent) return;
+	if (!this.env.address) {
+		// env.close() freed this orphan and its cursors
+		this.isDone = true;
+	} else if (this.refCount === 0) {
 		this.abort();
 		this.isDone = true;
-	} else if (
-		this.notCurrent &&
-		!this.isDone &&
-		this.refCount > 0 &&
-		this.refCount === (this.renewingRefCount || 0)
-	) {
+	} else if (!this.isDone && this.refCount === (this.renewingRefCount || 0)) {
 		// The only remaining refs on this orphaned snapshot are renewing (snapshot:false)
 		// cursors, which don't need a stable snapshot. Release it now rather than letting
 		// them pin it until they next iterate (they may be suspended across an await).
 		this.releaseToRenewingCursors();
-	} else if (this.refCount < 0)
-		throw new Error('Can not finish a transaction more times than it was used');
+	}
 };
 // Release the read snapshot held by an orphaned/reset txn whose only attached refs are renewing
 // (snapshot:false) cursors. Close those cursors first — aborting a txn with attached open cursors

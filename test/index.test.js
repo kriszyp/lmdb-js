@@ -2589,6 +2589,47 @@ describe('lmdb-js', function () {
 			db.status.should.equal('closed');
 			await writer.close();
 		});
+		it('finishes a renewal whose onDone closes the environment and throws', async function () {
+			let dbPath = path.join(testDirPath, 'closing-from-throwing-on-done');
+			let writer = open({ path: dbPath, compression: false });
+			for (let i = 0; i < 5; i++) writer.put(i, i);
+			await writer.flushed;
+			let db = open({ path: dbPath, compression: false });
+			let range = db.getRange({ snapshot: false });
+			range.onDone = () => {
+				db.close();
+				throw new Error('from onDone');
+			};
+			let iterator = range[Symbol.iterator]();
+			iterator.next();
+			// a held ref keeps the txn orphaned, rather than released, at the reset
+			let txn = db.useReadTransaction();
+			await delay(5);
+			await writer.put('moved', 1);
+			expect(() => iterator.next()).to.throw('from onDone');
+			db.status.should.equal('closed');
+			txn.done();
+			await writer.close();
+		});
+		it('still reports an extra done() on a txn held across close', async function () {
+			let db = await openWithData('closing-extra-done');
+			let txn = db.useReadTransaction();
+			await delay(5);
+			await db.put('moved', 1);
+			db.get(1);
+			txn.notCurrent.should.equal(true);
+			await db.close();
+			txn.done();
+			expect(() => txn.done()).to.throw('more times than it was used');
+		});
+		it('fails a deferred range first stepped inside a write transaction', async function () {
+			let db = await openWithData('deferred-range-write-txn');
+			for (let _ of db.getRange({}));
+			let iterator = db.getRange({})[Symbol.iterator]();
+			expect(() => db.transactionSync(() => iterator.next())).to.throw();
+			iterator.return();
+			await db.close();
+		});
 		it('does not hang close() after an async read fails to queue', async function () {
 			let db = await openWithData('closing-async-read-failure');
 			let failed = false;
@@ -2624,6 +2665,7 @@ describe('lmdb-js', function () {
 			).to.throw('from the callback');
 			calls.should.equal(1);
 			let closing = db.close();
+			(await db.getMany([])).should.deep.equal([]);
 			let error = await db.getMany([1]).then(
 				() => null,
 				(error) => error,
