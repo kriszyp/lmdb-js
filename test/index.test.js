@@ -2433,11 +2433,20 @@ describe('lmdb-js', function () {
 				() => db.getCount(),
 				() => db.useReadTransaction(),
 				() => db.getStats(),
-				() => db.prefetch([1]),
-				() => db.getAsync(1),
 			];
 			for (let read of reads)
 				expect(read).to.throw('Can not read from a closing database');
+			const rejection = (promise) =>
+				promise.then(
+					() => null,
+					(error) => error.message,
+				);
+			(await rejection(db.prefetch([1]))).should.equal(
+				'Can not read from a closing database',
+			);
+			(await rejection(db.getAsync(1))).should.equal(
+				'Can not read from a closing database',
+			);
 			// creating a range is lazy; reading it is what is refused
 			let range = db.getRange({ start: 0, end: 3 });
 			expect(() => Array.from(range)).to.throw('closing database');
@@ -2448,6 +2457,9 @@ describe('lmdb-js', function () {
 			await closing;
 			for (let read of reads)
 				expect(read).to.throw('Can not read from a closed database');
+			(await rejection(db.getAsync(1))).should.equal(
+				'Can not read from a closed database',
+			);
 			await settle();
 		});
 		it('refuses reads when close() starts with no current read txn', async function () {
@@ -2505,13 +2517,29 @@ describe('lmdb-js', function () {
 		});
 		it('refuses a snapshot: false iterator resumed after close', async function () {
 			let db = await openWithData('closing-renewing-iterator');
-			let iterator = db.getRange({ snapshot: false })[Symbol.iterator]();
+			let range = db.getRange({ snapshot: false });
+			let finished = 0;
+			range.onDone = () => finished++;
+			let iterator = range[Symbol.iterator]();
 			iterator.next();
 			await db.close();
-			expect(() => iterator.next()).to.throw(
-				'Can not read from a closed database',
-			);
+			for (let i = 0; i < 2; i++)
+				expect(() => iterator.next()).to.throw(
+					'Can not read from a closed database',
+				);
 			iterator.return().done.should.equal(true);
+			finished.should.equal(1);
+		});
+		it('finishes a range left open across close', async function () {
+			let db = await openWithData('closing-range-on-done');
+			let range = db.getRange({});
+			let finished = 0;
+			range.onDone = () => finished++;
+			let iterator = range[Symbol.iterator]();
+			iterator.next();
+			await db.close();
+			iterator.return();
+			finished.should.equal(1);
 		});
 		it('finishes a read txn held across close without touching freed state', async function () {
 			let db = await openWithData('closing-held-txn');
@@ -2538,12 +2566,63 @@ describe('lmdb-js', function () {
 			await child.close();
 			expect(() => iterator.next()).to.throw();
 			iterator.return();
+			should.not.exist(child.db.availableCursor);
 			await root.close();
 			await other.close();
 			other.status.should.equal('closed');
 		});
+		it('finishes a range whose onDone closes the environment', async function () {
+			let dbPath = path.join(testDirPath, 'closing-from-on-done');
+			let writer = open({ path: dbPath, compression: false });
+			for (let i = 0; i < 5; i++) writer.put(i, i);
+			await writer.flushed;
+			// with no writes of its own, this instance closes synchronously, inside onDone
+			let db = open({ path: dbPath, compression: false });
+			let range = db.getRange({});
+			range.onDone = () => db.close();
+			let iterator = range[Symbol.iterator]();
+			iterator.next();
+			await delay(5);
+			await writer.put('moved', 1);
+			db.get(1);
+			iterator.return();
+			db.status.should.equal('closed');
+			await writer.close();
+		});
+		it('does not hang close() after an async read fails to queue', async function () {
+			let db = await openWithData('closing-async-read-failure');
+			let failed = false;
+			try {
+				await db.getAsync('x'.repeat(5000));
+			} catch (error) {
+				failed = true;
+			}
+			failed.should.equal(true);
+			await db.close();
+		});
+		it('fails a reused cursor whose read txn ended before its first step', async function () {
+			let root = await openWithData('ended-txn-reused-cursor', { maxDbs: 2 });
+			for (let _ of root.getRange({}));
+			let iterator = root.getRange({})[Symbol.iterator]();
+			await delay(5);
+			await root.put('moved', 1);
+			root.get(1);
+			// opening a database commits the read txn that was current
+			root.openDB('other');
+			expect(() => iterator.next()).to.throw();
+			iterator.return();
+			await root.close();
+		});
 		it('rejects getMany once close() has begun', async function () {
 			let db = await openWithData('closing-get-many');
+			let calls = 0;
+			expect(() =>
+				db.getMany([], () => {
+					calls++;
+					throw new Error('from the callback');
+				}),
+			).to.throw('from the callback');
+			calls.should.equal(1);
 			let closing = db.close();
 			let error = await db.getMany([1]).then(
 				() => null,

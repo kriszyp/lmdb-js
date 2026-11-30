@@ -166,39 +166,48 @@ export function addReadMethods(
 				env.writeTxn ||
 				(options && options.transaction) ||
 				(readTxnRenewed ? readTxn : renewReadTxn(this));
-			txn.refCount = (txn.refCount || 0) + 1;
-			outstandingReads++;
 			if (!txn.address) {
 				throw new Error('Invalid transaction, it has no address');
 			}
-			let address = recordReadInstruction(
-				txn.address,
-				this.db.dbi,
-				id,
-				this.writeKey,
-				maxKeySize,
-				(rc, bufferId, offset, size) => {
-					if (rc && rc !== 1) callback(lmdbError(rc));
-					outstandingReads--;
-					let buffer = mmaps[bufferId];
-					if (!buffer) {
-						buffer = mmaps[bufferId] = getSharedBuffer(bufferId, env.address);
-					}
-					//console.log({bufferId, offset, size})
-					if (buffer.isSharedMap) {
-						// using LMDB shared memory
-						// TODO: We may want explicit support for clearing aborting the transaction on the next event turn,
-						// but for now we are relying on the GC to cleanup transaction for larger blocks of memory
-						let bytes = new Uint8Array(buffer, offset, size);
-						bytes.txn = txn;
-						callback(bytes, 0, size);
-					} else {
-						// using copied memory
-						txn.done(); // decrement and possibly abort
-						callback(buffer, offset, size);
-					}
-				},
-			);
+			txn.refCount = (txn.refCount || 0) + 1;
+			outstandingReads++;
+			let address;
+			try {
+				address = recordReadInstruction(
+					txn.address,
+					this.db.dbi,
+					id,
+					this.writeKey,
+					maxKeySize,
+					(rc, bufferId, offset, size) => {
+						// before a failure throws: close() waits for this count to drain
+						outstandingReads--;
+						if (rc && rc !== 1) callback(lmdbError(rc));
+						let buffer = mmaps[bufferId];
+						if (!buffer) {
+							buffer = mmaps[bufferId] = getSharedBuffer(bufferId, env.address);
+						}
+						//console.log({bufferId, offset, size})
+						if (buffer.isSharedMap) {
+							// using LMDB shared memory
+							// TODO: We may want explicit support for clearing aborting the transaction on the next event turn,
+							// but for now we are relying on the GC to cleanup transaction for larger blocks of memory
+							let bytes = new Uint8Array(buffer, offset, size);
+							bytes.txn = txn;
+							callback(bytes, 0, size);
+						} else {
+							// using copied memory
+							txn.done(); // decrement and possibly abort
+							callback(buffer, offset, size);
+						}
+					},
+				);
+			} catch (error) {
+				// such as an oversized key: no read was queued, and close() waits for this count
+				txn.refCount--;
+				outstandingReads--;
+				throw error;
+			}
 			if (address) {
 				startRead(address, () => {
 					resolveReads();
@@ -212,31 +221,36 @@ export function addReadMethods(
 					callback = resolve;
 					reject = rejectPromise;
 				});
-			this.getBFAsync(id, options, (buffer, offset, size) => {
-				if (this.useVersions) {
-					// TODO: And get the version
-					offset += 8;
-					size -= 8;
-				}
-				let bytes = new Uint8Array(buffer, offset, size);
-				let value;
-				try {
-					if (this.decoder) {
-						// the decoder potentially uses the data from the buffer in the future and needs a stable buffer
-						value = bytes && this.decoder.decode(bytes);
-					} else if (this.encoding == 'binary') {
-						value = bytes;
-					} else {
-						value = Buffer.prototype.utf8Slice.call(bytes, 0, size);
-						if (this.encoding == 'json' && value) value = JSON.parse(value);
+			try {
+				this.getBFAsync(id, options, (buffer, offset, size) => {
+					if (this.useVersions) {
+						// TODO: And get the version
+						offset += 8;
+						size -= 8;
 					}
-				} catch (error) {
-					// such as a decoder loading shared structures once close() refuses reads
-					if (reject) return reject(error);
-					throw error;
-				}
-				callback(value);
-			});
+					let bytes = new Uint8Array(buffer, offset, size);
+					let value;
+					try {
+						if (this.decoder) {
+							// the decoder potentially uses the data from the buffer in the future and needs a stable buffer
+							value = bytes && this.decoder.decode(bytes);
+						} else if (this.encoding == 'binary') {
+							value = bytes;
+						} else {
+							value = Buffer.prototype.utf8Slice.call(bytes, 0, size);
+							if (this.encoding == 'json' && value) value = JSON.parse(value);
+						}
+					} catch (error) {
+						// a throw here would escape the native read completion
+						if (reject) return reject(error);
+						throw error;
+					}
+					callback(value);
+				});
+			} catch (error) {
+				if (!reject) throw error;
+				reject(error);
+			}
 			return promise;
 		},
 		retain(data, options) {
@@ -607,8 +621,8 @@ export function addReadMethods(
 					try {
 						if (cursor) finishCursor();
 						let txnAddress;
-						txn = options.transaction;
-						if (txn) {
+						if (options.transaction) {
+							txn = options.transaction;
 							if (txn.isDone)
 								throw new Error(
 									'Can not iterate on range with transaction that is already' +
@@ -746,12 +760,17 @@ export function addReadMethods(
 
 				function finishCursor() {
 					if (!cursor) return;
-					// the txn was aborted, or freed by env.close() without being marked done: never touch the cursor
-					if (txn.isDone || !env.address) {
+					// a txn released while the env is open has closed its cursors
+					if (txn.isDone && env.address) {
 						cursor = null;
 						return;
 					}
 					if (iterable.onDone) iterable.onDone();
+					// env.close(), possibly called by onDone, freed the txn and its cursors
+					if (!env.address) {
+						cursor = null;
+						return;
+					}
 					if (cursorRenewId) {
 						txn.renewingRefCount--;
 						txn.renewingCursors?.delete(cursor);
@@ -766,7 +785,11 @@ export function addReadMethods(
 						txn.isDone = true;
 					}
 					if (!txn.isDone) {
-						if (db.availableCursor || txn != readTxn) {
+						if (
+							db.availableCursor ||
+							txn != readTxn ||
+							store.status !== 'open'
+						) {
 							cursor.close();
 						} else {
 							// try to reuse it
@@ -911,22 +934,22 @@ export function addReadMethods(
 							(callback = (error, results) =>
 								error ? reject(error) : resolve(results)),
 					);
-			try {
-				this.prefetch(keys, () => {
-					let results = new Array(keys.length);
-					try {
-						for (let i = 0, l = keys.length; i < l; i++) {
-							results[i] = get.call(this, keys[i]);
-						}
-					} catch (error) {
-						// a throw here would escape the native prefetch callback
-						return callback(error);
-					}
-					callback(null, results);
-				});
-			} catch (error) {
-				callback(error);
+			if (closing) {
+				callback(closedError());
+				return promise;
 			}
+			this.prefetch(keys, () => {
+				let results = new Array(keys.length);
+				try {
+					for (let i = 0, l = keys.length; i < l; i++) {
+						results[i] = get.call(this, keys[i]);
+					}
+				} catch (error) {
+					// a throw here would escape the native prefetch callback
+					return callback(error);
+				}
+				callback(null, results);
+			});
 			return promise;
 		},
 		getSharedBufferForGet(id, options) {
@@ -978,7 +1001,10 @@ export function addReadMethods(
 					return;
 				} else return Promise.resolve();
 			}
-			if (closing) throw closedError();
+			if (closing) {
+				if (callback) return callback(closedError());
+				return Promise.reject(closedError());
+			}
 			let buffers = [];
 			let startPosition;
 			let bufferHolder = {};
@@ -1057,8 +1083,7 @@ export function addReadMethods(
 					try {
 						env.close();
 					} catch (error) {}
-				} else if (env.address) {
-					// after the root closed, the dbi went with the env
+				} else {
 					closeParkedCursor(this.db);
 					parkedCursorDbs.delete(this.db);
 					this.db.close();
@@ -1164,8 +1189,8 @@ export function makeReusableBuffer(size) {
 
 Txn.prototype.done = function () {
 	this.refCount--;
-	// env.close() freed this txn and its cursors
-	if (!this.env.address) this.isDone = true;
+	// env.close() freed this orphan and its cursors
+	if (this.notCurrent && !this.env.address) this.isDone = true;
 	else if (this.refCount === 0 && this.notCurrent) {
 		this.abort();
 		this.isDone = true;

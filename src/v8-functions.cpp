@@ -51,7 +51,6 @@ int32_t iterateFast(Local<v8::Object> instance, double cwPointer) {
 	DbiWrap* dw = cw->dw;
 	dw->getFast = true;
 	MDB_val key, data;
-	// a closed dbi has no ew, a closed env no env
 	if (dw->ew == nullptr || dw->ew->env == nullptr)
 		return MDB_BAD_TXN;
 	int rc = mdb_cursor_get(cw->cursor, &key, &data, cw->iteratingOp);

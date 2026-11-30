@@ -102,7 +102,9 @@ int DbiWrap::open(int flags, char* name, bool hasVersions, LmdbKeyType keyType, 
 
 Value DbiWrap::close(const Napi::CallbackInfo& info) {
 	if (this->isOpen) {
-		mdb_dbi_close(this->env, this->dbi);
+		// once its EnvWrap has closed, the MDB_env may be freed; its dbis went with it
+		if (this->ew && this->ew->env)
+			mdb_dbi_close(this->env, this->dbi);
 		this->isOpen = false;
 		this->ew = nullptr;
 	}
