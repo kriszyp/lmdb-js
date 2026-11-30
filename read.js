@@ -764,6 +764,14 @@ export function addReadMethods(
 					);
 				}
 
+				// unlike finishCursor alone, which resetCursor calls to renew, this ends a renewing range too
+				function endIteration() {
+					try {
+						finishCursor();
+					} finally {
+						cursorRenewId = 0;
+					}
+				}
 				function finishCursor() {
 					if (!cursor) return;
 					// a txn released while the env is open has closed its cursors
@@ -815,12 +823,14 @@ export function addReadMethods(
 						let keySize, lastSize;
 						if (cursorRenewId && (cursorRenewId != renewId || txn.isDone)) {
 							if (flags & 0x10000) flags = flags & ~0x10000; // turn off exclusive start when repositioning
-							resetCursor();
-							keySize = position(0);
-							if (keySize < 0) {
-								// end the iteration: a later next() must not step an unpositioned cursor
-								finishCursor();
-								iterationError(keySize);
+							try {
+								resetCursor();
+								keySize = position(0);
+								if (keySize < 0) iterationError(keySize);
+							} catch (error) {
+								// a later next() must not step a cursor this did not position
+								endIteration();
+								throw error;
 							}
 						}
 						if (!cursor) {
@@ -831,9 +841,9 @@ export function addReadMethods(
 							keySize = position(options.offset);
 						} else keySize = iterate(cursorAddress);
 						if (keySize <= 0 || count++ >= limit) {
+							endIteration();
 							if (keySize < -30700 && keySize !== -30798)
 								iterationError(keySize);
-							finishCursor();
 							return ITERATOR_DONE;
 						}
 						if (!valuesForKey) {
@@ -920,11 +930,11 @@ export function addReadMethods(
 						}
 					},
 					return() {
-						finishCursor();
+						endIteration();
 						return ITERATOR_DONE;
 					},
 					throw() {
-						finishCursor();
+						endIteration();
 						return ITERATOR_DONE;
 					},
 				};
@@ -944,7 +954,7 @@ export function addReadMethods(
 							(callback = (error, results) =>
 								error ? reject(error) : resolve(results)),
 					);
-			if (closing && keys?.length) {
+			if (!env.address && keys?.length) {
 				callback(closedError());
 				return promise;
 			}
@@ -1011,7 +1021,8 @@ export function addReadMethods(
 					return;
 				} else return Promise.resolve();
 			}
-			if (closing) {
+			// prefetches read through their own txn, and close() waits for them, so only a closed env refuses one
+			if (!env.address) {
 				if (callback) return callback(closedError());
 				return Promise.reject(closedError());
 			}

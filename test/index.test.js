@@ -2441,9 +2441,8 @@ describe('lmdb-js', function () {
 					() => null,
 					(error) => error.message,
 				);
-			(await rejection(db.prefetch([1]))).should.equal(
-				'Can not read from a closing database',
-			);
+			// a prefetch reads through its own txn, which close() waits for
+			should.not.exist(await db.prefetch([1]));
 			(await rejection(db.getAsync(1))).should.equal(
 				'Can not read from a closing database',
 			);
@@ -2458,6 +2457,9 @@ describe('lmdb-js', function () {
 			for (let read of reads)
 				expect(read).to.throw('Can not read from a closed database');
 			(await rejection(db.getAsync(1))).should.equal(
+				'Can not read from a closed database',
+			);
+			(await rejection(db.prefetch([1]))).should.equal(
 				'Can not read from a closed database',
 			);
 			await settle();
@@ -2523,10 +2525,10 @@ describe('lmdb-js', function () {
 			let iterator = range[Symbol.iterator]();
 			iterator.next();
 			await db.close();
-			for (let i = 0; i < 2; i++)
-				expect(() => iterator.next()).to.throw(
-					'Can not read from a closed database',
-				);
+			expect(() => iterator.next()).to.throw(
+				'Can not read from a closed database',
+			);
+			iterator.next().done.should.equal(true);
 			iterator.return().done.should.equal(true);
 			finished.should.equal(1);
 		});
@@ -2565,6 +2567,7 @@ describe('lmdb-js', function () {
 			iterator.next();
 			await child.close();
 			expect(() => iterator.next()).to.throw();
+			iterator.next().done.should.equal(true);
 			iterator.return();
 			should.not.exist(child.db.availableCursor);
 			await root.close();
@@ -2646,9 +2649,9 @@ describe('lmdb-js', function () {
 				return keys;
 			});
 			keys.should.deep.equal([3, 4]);
+			await delay(5);
+			iterator.next().done.should.equal(true);
 			await db.close();
-			for (let i = 0; i < 2; i++)
-				expect(() => iterator.next()).to.throw('closed database');
 		});
 		it('does not hang close() after an async read fails to queue', async function () {
 			let db = await openWithData('closing-async-read-failure');
@@ -2673,6 +2676,13 @@ describe('lmdb-js', function () {
 			expect(() => iterator.next()).to.throw();
 			iterator.return();
 			await root.close();
+		});
+		it('lets a write callback that close() drains read with getMany', async function () {
+			let db = await openWithData('closing-get-many-in-write-txn');
+			let values = db.transaction(() => db.getMany([1, 2]));
+			let closing = db.close();
+			(await values).should.deep.equal(['v1', 'v2']);
+			await closing;
 		});
 		it('rejects getMany once close() has begun', async function () {
 			let db = await openWithData('closing-get-many');
