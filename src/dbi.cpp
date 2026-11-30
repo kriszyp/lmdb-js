@@ -144,7 +144,9 @@ Value DbiWrap::drop(const Napi::CallbackInfo& info) {
 
 Value DbiWrap::stat(const Napi::CallbackInfo& info) {
 	MDB_stat stat;
-	mdb_stat(this->ew->getReadTxn(), dbi, &stat);
+	int rc = mdb_stat(this->ew->getReadTxn(), dbi, &stat);
+	if (rc)
+		return throwLmdbError(info.Env(), rc);
 	Object stats = Object::New(info.Env());
 	stats.Set("pageSize", Number::New(info.Env(), stat.ms_psize));
 	stats.Set("treeDepth", Number::New(info.Env(), stat.ms_depth));
@@ -213,6 +215,8 @@ NAPI_FUNCTION(directWrite) {
 	EnvWrap* ew = dw->ew;
 	char* keyBuffer = ew->keyBuffer;
 	MDB_txn* txn = ew->getReadTxn(txnAddress);
+	if (!txn)
+		RETURN_INT32(-EINVAL);
 	MDB_val key, data;
 	key.mv_size = keySize;
 	key.mv_data = (void*) keyBuffer;

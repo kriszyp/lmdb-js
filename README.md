@@ -372,7 +372,7 @@ It is critical that you mark read transactions as done when you no longer need i
 
 ### `db.close(): Promise`
 
-This will close the current db. This closes the underlying LMDB database, and if this is the root database (opened with `open` as opposed to `db.openDB`), it will close the environment (and child databases will no longer be able to interact with the database). This is asynchronous, waiting for any outstanding transactions to finish before closing the database.
+This will close the current db. This closes the underlying LMDB database, and if this is the root database (opened with `open` as opposed to `db.openDB`), it will close the environment (and child databases will no longer be able to interact with the database). This is asynchronous, waiting for any outstanding transactions to finish before closing the database. Once `close()` is called on a root database, new reads from it and its child databases throw `Can not read from a closing database` (`closed` once it has closed). Reads that began earlier, such as a range iteration or a `getAsync`, can finish until the environment closes, and values already held in a `cache` are still returned.
 
 ### `db.doesExist(key, valueOrVersion): boolean`
 

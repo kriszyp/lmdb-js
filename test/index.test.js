@@ -13,7 +13,7 @@ let nativeMethods,
 	dirName = dirname(fileURLToPath(import.meta.url));
 
 import { createRequire } from 'node:module';
-import { createBufferForAddress, fs } from '../native.js';
+import { createBufferForAddress, Cursor, fs } from '../native.js';
 import {
 	ABORT,
 	IF_EXISTS,
@@ -2400,6 +2400,156 @@ describe('lmdb-js', function () {
 			callbackStatus.should.equal('closed');
 			await first;
 			await db.close();
+		});
+	});
+	describe('Reads on a closing environment', function () {
+		async function openWithData(name, options) {
+			let db = open({
+				path: path.join(testDirPath, name),
+				compression: false,
+				...options,
+			});
+			for (let i = 0; i < 20; i++) db.put(i, 'v' + i);
+			await db.flushed;
+			return db;
+		}
+		// close() keeps the environment open until it has drained this write
+		function closeWithPendingWrite(db) {
+			db.put('pending', 1);
+			return db.close();
+		}
+		// long enough for a read txn reset timer armed during close to fire inside the test
+		const settle = () => delay(20);
+		it('refuses new reads once close() begins, without a reset timer firing later', async function () {
+			let db = await openWithData('closing-reads');
+			db.get(1);
+			let closing = closeWithPendingWrite(db);
+			let reads = [
+				() => db.get(2),
+				() => db.getBinary(2),
+				() => db.doesExist(2),
+				() => Array.from(db.getRange({ start: 0, end: 3 })),
+				() => Array.from(db.getKeys()),
+				() => db.getCount(),
+				() => db.useReadTransaction(),
+				() => db.getStats(),
+				() => db.prefetch([1]),
+				() => db.getAsync(1),
+			];
+			for (let read of reads)
+				expect(read).to.throw('Can not read from a closing database');
+			// creating a range is lazy; reading it is what is refused
+			let range = db.getRange({ start: 0, end: 3 });
+			expect(() => Array.from(range)).to.throw('closing database');
+			await Promise.resolve();
+			expect(() => db.get(3)).to.throw('closing database');
+			await new Promise((resolve) => setImmediate(resolve));
+			expect(() => db.get(4)).to.throw(`${db.status} database`);
+			await closing;
+			for (let read of reads)
+				expect(read).to.throw('Can not read from a closed database');
+			await settle();
+		});
+		it('refuses reads when close() starts with no current read txn', async function () {
+			let db = await openWithData('closing-no-read-txn');
+			let iterator = db.getRange({})[Symbol.iterator]();
+			iterator.next();
+			// the reset orphans the read txn the iterator holds, and returning the iterator frees it
+			await delay(5);
+			iterator.return();
+			let closing = closeWithPendingWrite(db);
+			expect(() => db.get(2)).to.throw('closing database');
+			await closing;
+			await settle();
+		});
+		it('refuses reads on child databases when the root closes', async function () {
+			let root = await openWithData('closing-child', { maxDbs: 2 });
+			let child = root.openDB('child');
+			await child.put(1, 'a');
+			child.get(1).should.equal('a');
+			let closing = closeWithPendingWrite(root);
+			expect(() => child.get(1)).to.throw('closing database');
+			await closing;
+			expect(() => child.get(1)).to.throw('closed database');
+			await settle();
+		});
+		it('lets an iterator started before close() keep reading until the environment closes', async function () {
+			let db = await openWithData('closing-iterator');
+			let iterator = db.getRange({})[Symbol.iterator]();
+			iterator.next().value.key.should.equal(0);
+			let exhausted = db.getRange({ start: 0, end: 2 })[Symbol.iterator]();
+			while (!exhausted.next().done);
+			let closing = closeWithPendingWrite(db);
+			iterator.next().value.key.should.equal(1);
+			await closing;
+			expect(() => iterator.next()).to.throw(
+				'Can not read from a closed database',
+			);
+			iterator.return().done.should.equal(true);
+			exhausted.next().done.should.equal(true);
+			await settle();
+		});
+		it('refuses an iterator on an orphaned read txn after close', async function () {
+			let db = await openWithData('closing-orphaned-iterator');
+			let orphaned = db.getRange({})[Symbol.iterator]();
+			orphaned.next();
+			await delay(5);
+			// a write moves the txn id on, so the next read starts a new txn instead of reusing the orphan
+			await db.put('moved', 1);
+			db.get(1);
+			await db.close();
+			expect(() => orphaned.next()).to.throw(
+				'Can not read from a closed database',
+			);
+			orphaned.return().done.should.equal(true);
+		});
+		it('settles reads admitted before close()', async function () {
+			let db = await openWithData('closing-admitted-reads');
+			let asyncGets = [];
+			for (let i = 0; i < 20; i++) asyncGets.push(db.getAsync(i));
+			let scanned = db.transaction(
+				() => Array.from(db.getKeys({ start: 0, end: 100 })).length,
+			);
+			// its gets run after the prefetch, once close() has begun
+			let manyError = db.getMany([1, 2, 3]).then(
+				() => null,
+				(error) => error,
+			);
+			let closing = db.close();
+			(await Promise.all(asyncGets)).should.deep.equal(
+				Array.from({ length: 20 }, (_, i) => 'v' + i),
+			);
+			(await scanned).should.equal(20);
+			(await manyError).message.should.equal(
+				'Can not read from a closing database',
+			);
+			await closing;
+			await settle();
+		});
+		it('keeps resetReadTxn harmless while close() drains writes', async function () {
+			let db = await openWithData('closing-reset');
+			db.get(1);
+			let closing = closeWithPendingWrite(db);
+			db.resetReadTxn();
+			await closing;
+			db.resetReadTxn();
+			let reopened = open({
+				path: path.join(testDirPath, 'closing-reset'),
+				compression: false,
+			});
+			reopened.get('pending').should.equal(1);
+			await reopened.close();
+			await settle();
+		});
+		it('does not renew an ended read txn for a native read without an explicit txn', async function () {
+			let db = await openWithData('ended-read-txn');
+			db.get(1);
+			db._commitReadTxn();
+			expect(() => new Cursor(db.db, 0)).to.throw();
+			expect(() => db.db.stat()).to.throw();
+			db.get(1).should.equal('v1');
+			await db.close();
+			expect(() => new Cursor(db.db, 0)).to.throw();
 		});
 	});
 	describe('Close releases the environment', function () {

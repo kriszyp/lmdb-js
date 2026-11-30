@@ -237,8 +237,6 @@ MDB_txn* EnvWrap::getReadTxn(int64_t tw_address) {
 		txn = currentReadTxn;
 	int rc = mdb_txn_renew(txn); // always try to renew
 	if (rc) {
-		if (!txn)
-			fprintf(stderr, "No current read transaction available");
 		if (rc != EINVAL) // EINVAL indicates that the transaction is already renewed, which we can just allow
 			return nullptr; // if there was a real error, signal with nullptr and let error propagate with last_error
 	}

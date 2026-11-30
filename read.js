@@ -62,6 +62,14 @@ export function addReadMethods(
 		asSafeBuffer = false;
 	let renewId = 1;
 	let outstandingReads = 0;
+	// set once the root close() begins: no read may take or renew the shared read txn after that, which leaves
+	// close() the only owner of the txn it aborts once admitted reads drain
+	let closing = false;
+	function closedError() {
+		return new Error(
+			`Can not read from a ${env.address ? 'closing' : 'closed'} database`,
+		);
+	}
 	// mdb_cursor_close reads the cursor's txn (and, when remapping, its pages), so a parked cursor is
 	// closed before its read txn is orphaned or freed, or reset under remapping
 	const parkedCursorDbs = new Set();
@@ -647,9 +655,7 @@ export function addReadMethods(
 					return count;
 				}
 				function position(offset) {
-					if (!env.address) {
-						throw new Error('Can not iterate on a closed database');
-					}
+					if (!env.address) throw closedError();
 					let keySize =
 						currentKey === undefined
 							? 0
@@ -730,7 +736,8 @@ export function addReadMethods(
 				}
 
 				function finishCursor() {
-					if (!cursor || txn.isDone) return;
+					// once the env closes, its txns are freed even if they were never marked done
+					if (!cursor || txn.isDone || !env.address) return;
 					if (iterable.onDone) iterable.onDone();
 					if (cursorRenewId) {
 						txn.renewingRefCount--;
@@ -776,7 +783,10 @@ export function addReadMethods(
 							keySize = position(options.offset);
 						} else keySize = iterate(cursorAddress);
 						if (keySize <= 0 || count++ >= limit) {
-							if (keySize < -30700 && keySize !== -30798) lmdbError(keySize);
+							if (keySize < -30700 && keySize !== -30798) {
+								if (!env.address) throw closedError();
+								lmdbError(keySize);
+							}
 							finishCursor();
 							return ITERATOR_DONE;
 						}
@@ -884,12 +894,19 @@ export function addReadMethods(
 			let promise = callback
 				? undefined
 				: new Promise(
-						(resolve) => (callback = (error, results) => resolve(results)),
+						(resolve, reject) =>
+							(callback = (error, results) =>
+								error ? reject(error) : resolve(results)),
 					);
 			this.prefetch(keys, () => {
 				let results = new Array(keys.length);
-				for (let i = 0, l = keys.length; i < l; i++) {
-					results[i] = get.call(this, keys[i]);
+				try {
+					for (let i = 0, l = keys.length; i < l; i++) {
+						results[i] = get.call(this, keys[i]);
+					}
+				} catch (error) {
+					// a throw here would escape the native prefetch callback instead of reaching the caller
+					return callback(error);
 				}
 				callback(null, results);
 			});
@@ -944,6 +961,7 @@ export function addReadMethods(
 					return;
 				} else return Promise.resolve();
 			}
+			if (closing) throw closedError();
 			let buffers = [];
 			let startPosition;
 			let bufferHolder = {};
@@ -985,9 +1003,6 @@ export function addReadMethods(
 		},
 		useReadTransaction() {
 			let txn = readTxnRenewed ? readTxn : renewReadTxn(this);
-			if (!txn.use) {
-				throw new Error('Can not use read transaction from a closed database');
-			}
 			// because the renew actually happens lazily in read operations, renew needs to be explicit
 			// here in order to actually secure a real read transaction. Try to only do it if necessary;
 			// once it has a refCount, it should be good to go
@@ -1000,35 +1015,26 @@ export function addReadMethods(
 			this.status = 'closing';
 			let txnPromise;
 			if (this.isRoot) {
-				// if it is root, we need to abort and/or wait for transactions to finish
-				closeParkedCursors();
-				if (readTxn) {
-					try {
-						readTxn.abort();
-					} catch (error) {}
-				} else readTxn = {};
-				readTxn.isDone = true;
-				Object.defineProperty(readTxn, 'renew', {
-					value: () => {
-						throw new Error('Can not read from a closed database');
-					},
-					configurable: true,
-				});
-				Object.defineProperty(readTxn, 'use', {
-					value: () => {
-						throw new Error('Can not read from a closed database');
-					},
-					configurable: true,
-				});
+				closing = true;
+				clearTimeout(readTxnRenewed);
 				readTxnRenewed = null;
 				txnPromise = this._endWrites && this._endWrites();
 			}
 			const doClose = () => {
 				if (this.isRoot) {
+					// reads admitted before close() (async gets, prefetches) still use the read txn
 					if (outstandingReads > 0) {
 						return new Promise((resolve) =>
 							setTimeout(() => resolve(doClose()), 1),
 						);
+					}
+					closeParkedCursors();
+					if (readTxn) {
+						try {
+							readTxn.abort();
+						} catch (error) {}
+						readTxn.isDone = true;
+						readTxn = null;
 					}
 					env.address = 0;
 					try {
@@ -1065,9 +1071,7 @@ export function addReadMethods(
 		return new Uint8Array(buffer, offset, size);
 	}
 	function renewReadTxn(store) {
-		if (!env.address) {
-			throw new Error('Can not renew a transaction from a closed database');
-		}
+		if (closing) throw closedError();
 		if (!readTxn) {
 			let retries = 0;
 			let waitArray;
