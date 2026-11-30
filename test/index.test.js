@@ -2570,6 +2570,8 @@ describe('lmdb-js', function () {
 			await root.close();
 			await other.close();
 			other.status.should.equal('closed');
+			await other.close();
+			other.status.should.equal('closed');
 		});
 		it('finishes a range whose onDone closes the environment', async function () {
 			let dbPath = path.join(testDirPath, 'closing-from-on-done');

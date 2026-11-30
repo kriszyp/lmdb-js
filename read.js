@@ -1056,6 +1056,10 @@ export function addReadMethods(
 			return txn;
 		},
 		close(callback) {
+			if (!this.isRoot && this.status === 'closed') {
+				if (callback) callback();
+				return Promise.resolve();
+			}
 			this.status = 'closing';
 			let txnPromise;
 			if (this.isRoot) {
