@@ -817,8 +817,11 @@ export function addReadMethods(
 							if (flags & 0x10000) flags = flags & ~0x10000; // turn off exclusive start when repositioning
 							resetCursor();
 							keySize = position(0);
-							if (keySize < -30700 && keySize !== -30798)
+							if (keySize < 0) {
+								// end the iteration: a later next() must not step an unpositioned cursor
+								finishCursor();
 								iterationError(keySize);
+							}
 						}
 						if (!cursor) {
 							return ITERATOR_DONE;

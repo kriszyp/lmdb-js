@@ -2647,6 +2647,8 @@ describe('lmdb-js', function () {
 			});
 			keys.should.deep.equal([3, 4]);
 			await db.close();
+			for (let i = 0; i < 2; i++)
+				expect(() => iterator.next()).to.throw('closed database');
 		});
 		it('does not hang close() after an async read fails to queue', async function () {
 			let db = await openWithData('closing-async-read-failure');
