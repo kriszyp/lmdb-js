@@ -764,59 +764,57 @@ export function addReadMethods(
 					);
 				}
 
-				// unlike finishCursor alone, which resetCursor calls to renew, this ends a renewing range too
-				function endIteration() {
-					try {
-						finishCursor();
-					} finally {
-						cursorRenewId = 0;
-					}
-				}
-				function finishCursor() {
-					if (!cursor) return;
+				// ending clears the renewal id too, so a finished snapshot: false range stays finished;
+				// resetCursor finishes without it to renew
+				function finishCursor(ending) {
+					let onDoneError;
 					// a txn released while the env is open has closed its cursors
-					if (txn.isDone && env.address) {
-						cursor = null;
-						return;
-					}
-					try {
-						if (iterable.onDone) iterable.onDone();
-					} finally {
+					if (cursor && !(txn.isDone && env.address)) {
+						if (iterable.onDone) {
+							try {
+								iterable.onDone();
+							} catch (error) {
+								onDoneError = error;
+							}
+						}
 						// env.close(), possibly called by onDone, freed the txn and its cursors
-						if (closing && !env.address) cursor = null;
-					}
-					if (!cursor) return;
-					if (cursorRenewId) {
-						txn.renewingRefCount--;
-						txn.renewingCursors?.delete(cursor);
-					}
-					if (txn.refCount <= 1 && txn.notCurrent) {
-						cursor.close(); // this must be closed before the transaction is aborted or it can cause a
-						// segmentation fault
-					}
-					if (txn.done) txn.done();
-					else if (--txn.refCount <= 0 && txn.notCurrent) {
-						txn.abort();
-						txn.isDone = true;
-					}
-					if (!txn.isDone) {
-						if (
-							db.availableCursor ||
-							txn != readTxn ||
-							store.status !== 'open'
-						) {
-							cursor.close();
-						} else {
-							// try to reuse it
-							db.availableCursor = cursor;
-							db.cursorTxn = txn;
-							if (!db.cursorParked) {
-								db.cursorParked = true;
-								parkedCursorDbs.add(db);
+						if (!closing || env.address) {
+							if (cursorRenewId) {
+								txn.renewingRefCount--;
+								txn.renewingCursors?.delete(cursor);
+							}
+							if (txn.refCount <= 1 && txn.notCurrent) {
+								cursor.close(); // this must be closed before the transaction is aborted or it can cause a
+								// segmentation fault
+							}
+							if (txn.done) txn.done();
+							else if (--txn.refCount <= 0 && txn.notCurrent) {
+								txn.abort();
+								txn.isDone = true;
+							}
+							if (!txn.isDone) {
+								if (
+									db.availableCursor ||
+									txn != readTxn ||
+									store.status !== 'open'
+								) {
+									cursor.close();
+								} else {
+									// try to reuse it
+									db.availableCursor = cursor;
+									db.cursorTxn = txn;
+									if (!db.cursorParked) {
+										db.cursorParked = true;
+										parkedCursorDbs.add(db);
+									}
+								}
 							}
 						}
 					}
 					cursor = null;
+					if (ending) cursorRenewId = 0;
+					// only once finished: a cursor left behind could be stepped after its txn is freed
+					if (onDoneError) throw onDoneError;
 				}
 				return {
 					next() {
@@ -829,7 +827,9 @@ export function addReadMethods(
 								if (keySize < 0) iterationError(keySize);
 							} catch (error) {
 								// a later next() must not step a cursor this did not position
-								endIteration();
+								try {
+									finishCursor(true);
+								} catch (onDoneError) {}
 								throw error;
 							}
 						}
@@ -838,10 +838,18 @@ export function addReadMethods(
 						}
 						if (count === 0) {
 							// && includeValues) // on first entry, get current value if we need to
-							keySize = position(options.offset);
+							try {
+								keySize = position(options.offset);
+							} catch (error) {
+								// such as a closed env or an oversized end key: release the ref taken for this range
+								try {
+									finishCursor(true);
+								} catch (onDoneError) {}
+								throw error;
+							}
 						} else keySize = iterate(cursorAddress);
 						if (keySize <= 0 || count++ >= limit) {
-							endIteration();
+							finishCursor(true);
 							if (keySize < -30700 && keySize !== -30798)
 								iterationError(keySize);
 							return ITERATOR_DONE;
@@ -930,11 +938,11 @@ export function addReadMethods(
 						}
 					},
 					return() {
-						endIteration();
+						finishCursor(true);
 						return ITERATOR_DONE;
 					},
 					throw() {
-						endIteration();
+						finishCursor(true);
 						return ITERATOR_DONE;
 					},
 				};

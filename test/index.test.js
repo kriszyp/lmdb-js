@@ -2653,6 +2653,43 @@ describe('lmdb-js', function () {
 			iterator.next().done.should.equal(true);
 			await db.close();
 		});
+		it('finishes a range before rethrowing from its onDone', async function () {
+			let db = await openWithData('throwing-on-done');
+			let iterator;
+			db.transactionSync(() => {
+				let range = db.getRange({});
+				range.onDone = () => {
+					throw new Error('from onDone');
+				};
+				iterator = range[Symbol.iterator]();
+				iterator.next();
+				expect(() => iterator.return()).to.throw('from onDone');
+			});
+			// the commit freed the write txn's cursors
+			iterator.next().done.should.equal(true);
+			let range = db.getRange({ snapshot: false });
+			range.onDone = () => {
+				throw new Error('from onDone');
+			};
+			let renewing = range[Symbol.iterator]();
+			renewing.next();
+			expect(() => renewing.return()).to.throw('from onDone');
+			renewing.return().done.should.equal(true);
+			await delay(5);
+			Array.from(db.getKeys({ start: 0, end: 20 })).length.should.equal(20);
+			await db.close();
+		});
+		it('finishes a range whose first step comes after close', async function () {
+			let db = await openWithData('closing-before-first-step');
+			let range = db.getRange({});
+			let finished = 0;
+			range.onDone = () => finished++;
+			let iterator = range[Symbol.iterator]();
+			await db.close();
+			expect(() => iterator.next()).to.throw('closed database');
+			finished.should.equal(1);
+			iterator.next().done.should.equal(true);
+		});
 		it('does not hang close() after an async read fails to queue', async function () {
 			let db = await openWithData('closing-async-read-failure');
 			let failed = false;
