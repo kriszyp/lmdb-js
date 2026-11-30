@@ -650,7 +650,6 @@ export function addReadMethods(
 							db.availableCursor = null;
 							flags |= 0x2000;
 						} else {
-							flags &= ~0x2000; // a new cursor is already on its txn
 							cursor = new Cursor(db, txnAddress || 0);
 						}
 						cursorAddress = cursor.address;
@@ -670,7 +669,6 @@ export function addReadMethods(
 							try {
 								cursor.close();
 							} catch (error) {}
-							cursor = null;
 						}
 						throw error;
 					}
@@ -678,13 +676,9 @@ export function addReadMethods(
 				resetCursor();
 				if (options.onlyCount) {
 					flags |= 0x1000;
-					let count;
-					try {
-						count = position(options.offset);
-					} finally {
-						finishCursor();
-					}
+					let count = position(options.offset);
 					if (count < 0) lmdbError(count);
+					finishCursor();
 					return count;
 				}
 				function position(offset) {
@@ -768,91 +762,70 @@ export function addReadMethods(
 					);
 				}
 
-				// ending clears the renewal id too, so a finished snapshot: false range stays finished;
-				// resetCursor finishes without it to renew
-				function finishCursor(ending) {
-					let onDoneThrew, onDoneError;
+				function finishCursor() {
+					if (!cursor) return;
 					// a txn released while the env is open has closed its cursors
-					if (cursor && !(txn.isDone && env.address)) {
-						try {
-							if (iterable.onDone) iterable.onDone();
-						} catch (error) {
-							onDoneThrew = true;
-							onDoneError = error;
-						}
-						// onDone may have finished this range itself, or env.close() freed the txn and its cursors
-						if (cursor && (!closing || env.address)) {
-							if (cursorRenewId) {
-								txn.renewingRefCount--;
-								txn.renewingCursors?.delete(cursor);
-							}
-							if (txn.refCount <= 1 && txn.notCurrent) {
-								cursor.close(); // this must be closed before the transaction is aborted or it can cause a
-								// segmentation fault
-							}
-							if (txn.done) txn.done();
-							else if (--txn.refCount <= 0 && txn.notCurrent) {
-								txn.abort();
-								txn.isDone = true;
-							}
-							if (!txn.isDone) {
-								if (
-									db.availableCursor ||
-									txn != readTxn ||
-									store.status !== 'open'
-								) {
-									cursor.close();
-								} else {
-									// try to reuse it
-									db.availableCursor = cursor;
-									db.cursorTxn = txn;
-									if (!db.cursorParked) {
-										db.cursorParked = true;
-										parkedCursorDbs.add(db);
-									}
-								}
+					if (txn.isDone && env.address) {
+						cursor = null;
+						return;
+					}
+					try {
+						if (iterable.onDone) iterable.onDone();
+					} finally {
+						// env.close(), possibly called by onDone, freed the txn and its cursors
+						if (closing && !env.address) cursor = null;
+					}
+					if (!cursor) return; // or onDone finished this range itself
+					if (cursorRenewId) {
+						txn.renewingRefCount--;
+						txn.renewingCursors?.delete(cursor);
+					}
+					if (txn.refCount <= 1 && txn.notCurrent) {
+						cursor.close(); // this must be closed before the transaction is aborted or it can cause a
+						// segmentation fault
+					}
+					if (txn.done) txn.done();
+					else if (--txn.refCount <= 0 && txn.notCurrent) {
+						txn.abort();
+						txn.isDone = true;
+					}
+					if (!txn.isDone) {
+						if (
+							db.availableCursor ||
+							txn != readTxn ||
+							store.status !== 'open'
+						) {
+							cursor.close();
+						} else {
+							// try to reuse it
+							db.availableCursor = cursor;
+							db.cursorTxn = txn;
+							if (!db.cursorParked) {
+								db.cursorParked = true;
+								parkedCursorDbs.add(db);
 							}
 						}
 					}
 					cursor = null;
-					if (ending) cursorRenewId = 0;
-					// only once finished: a cursor left behind could be stepped after its txn is freed
-					if (onDoneThrew) throw onDoneError;
 				}
 				return {
 					next() {
 						let keySize, lastSize;
 						if (cursorRenewId && (cursorRenewId != renewId || txn.isDone)) {
 							if (flags & 0x10000) flags = flags & ~0x10000; // turn off exclusive start when repositioning
-							try {
-								resetCursor();
-								keySize = position(0);
-								if (keySize < 0) iterationError(keySize);
-							} catch (error) {
-								// a later next() must not step a cursor this did not position
-								try {
-									finishCursor(true);
-								} catch (onDoneError) {}
-								throw error;
-							}
+							resetCursor();
+							keySize = position(0);
 						}
 						if (!cursor) {
 							return ITERATOR_DONE;
 						}
 						if (count === 0) {
 							// && includeValues) // on first entry, get current value if we need to
-							try {
-								keySize = position(options.offset);
-							} catch (error) {
-								// such as a closed env or an oversized end key: release the ref taken for this range
-								try {
-									finishCursor(true);
-								} catch (onDoneError) {}
-								throw error;
-							}
+							keySize = position(options.offset);
 						} else keySize = iterate(cursorAddress);
 						if (keySize <= 0 || count++ >= limit) {
-							finishCursor(true);
+							// before raising: a failed cursor renew used to end the range quietly, releasing it
+							finishCursor();
 							if (keySize < -30700 && keySize !== -30798)
 								iterationError(keySize);
 							return ITERATOR_DONE;
@@ -941,11 +914,11 @@ export function addReadMethods(
 						}
 					},
 					return() {
-						finishCursor(true);
+						finishCursor();
 						return ITERATOR_DONE;
 					},
 					throw() {
-						finishCursor(true);
+						finishCursor();
 						return ITERATOR_DONE;
 					},
 				};
@@ -965,11 +938,8 @@ export function addReadMethods(
 							(callback = (error, results) =>
 								error ? reject(error) : resolve(results)),
 					);
-			if (!env.address && keys?.length) {
-				callback(closedError());
-				return promise;
-			}
-			this.prefetch(keys, () => {
+			this.prefetch(keys, (error) => {
+				if (error) return callback(error);
 				let results = new Array(keys.length);
 				try {
 					for (let i = 0, l = keys.length; i < l; i++) {
@@ -1032,11 +1002,6 @@ export function addReadMethods(
 					return;
 				} else return Promise.resolve();
 			}
-			// prefetches read through their own txn, and close() waits for them, so only a closed env refuses one
-			if (!env.address) {
-				if (callback) return callback(closedError());
-				return Promise.reject(closedError());
-			}
 			let buffers = [];
 			let startPosition;
 			let bufferHolder = {};
@@ -1067,6 +1032,13 @@ export function addReadMethods(
 			}
 			saveKey(undefined, this.writeKey, bufferHolder, maxKeySize);
 			saveReferenceToBuffer();
+			// after encoding, which can run code that closes the env. A prefetch only warms pages, so one
+			// started once close() begins is skipped rather than extending the drain
+			if (closing) {
+				let error = env.address ? null : closedError();
+				if (callback) return callback(error);
+				return error ? Promise.reject(error) : Promise.resolve();
+			}
 			outstandingReads++;
 			prefetch(this.dbAddress, startPosition, (error) => {
 				outstandingReads--;
@@ -1180,6 +1152,7 @@ export function addReadMethods(
 		// lmdb native read/call so as to avoid an extra native call
 		readTxnRenewed = setTimeout(resetReadTxn, 0);
 		store.emit('begin-transaction');
+		if (closing) throw closedError(); // a listener closed the env
 		return readTxn;
 	}
 	function resetReadTxn() {
