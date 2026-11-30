@@ -62,8 +62,7 @@ export function addReadMethods(
 		asSafeBuffer = false;
 	let renewId = 1;
 	let outstandingReads = 0;
-	// set once the root close() begins: no read may take or renew the shared read txn after that, which leaves
-	// close() the only owner of the txn it aborts once admitted reads drain
+	// once the root close() begins, no read may take or renew the shared read txn: close() owns it
 	let closing = false;
 	function closedError() {
 		return new Error(
@@ -207,8 +206,12 @@ export function addReadMethods(
 			}
 		},
 		getAsync(id, options, callback) {
-			let promise;
-			if (!callback) promise = new Promise((resolve) => (callback = resolve));
+			let promise, reject;
+			if (!callback)
+				promise = new Promise((resolve, rejectPromise) => {
+					callback = resolve;
+					reject = rejectPromise;
+				});
 			this.getBFAsync(id, options, (buffer, offset, size) => {
 				if (this.useVersions) {
 					// TODO: And get the version
@@ -217,14 +220,20 @@ export function addReadMethods(
 				}
 				let bytes = new Uint8Array(buffer, offset, size);
 				let value;
-				if (this.decoder) {
-					// the decoder potentially uses the data from the buffer in the future and needs a stable buffer
-					value = bytes && this.decoder.decode(bytes);
-				} else if (this.encoding == 'binary') {
-					value = bytes;
-				} else {
-					value = Buffer.prototype.utf8Slice.call(bytes, 0, size);
-					if (this.encoding == 'json' && value) value = JSON.parse(value);
+				try {
+					if (this.decoder) {
+						// the decoder potentially uses the data from the buffer in the future and needs a stable buffer
+						value = bytes && this.decoder.decode(bytes);
+					} else if (this.encoding == 'binary') {
+						value = bytes;
+					} else {
+						value = Buffer.prototype.utf8Slice.call(bytes, 0, size);
+						if (this.encoding == 'json' && value) value = JSON.parse(value);
+					}
+				} catch (error) {
+					// such as a decoder loading shared structures once close() refuses reads
+					if (reject) return reject(error);
+					throw error;
 				}
 				callback(value);
 			});
@@ -736,8 +745,12 @@ export function addReadMethods(
 				}
 
 				function finishCursor() {
-					// once the env closes, its txns are freed even if they were never marked done
-					if (!cursor || txn.isDone || !env.address) return;
+					if (!cursor) return;
+					// the txn was aborted, or freed by env.close() without being marked done: never touch the cursor
+					if (txn.isDone || !env.address) {
+						cursor = null;
+						return;
+					}
 					if (iterable.onDone) iterable.onDone();
 					if (cursorRenewId) {
 						txn.renewingRefCount--;
@@ -898,18 +911,22 @@ export function addReadMethods(
 							(callback = (error, results) =>
 								error ? reject(error) : resolve(results)),
 					);
-			this.prefetch(keys, () => {
-				let results = new Array(keys.length);
-				try {
-					for (let i = 0, l = keys.length; i < l; i++) {
-						results[i] = get.call(this, keys[i]);
+			try {
+				this.prefetch(keys, () => {
+					let results = new Array(keys.length);
+					try {
+						for (let i = 0, l = keys.length; i < l; i++) {
+							results[i] = get.call(this, keys[i]);
+						}
+					} catch (error) {
+						// a throw here would escape the native prefetch callback
+						return callback(error);
 					}
-				} catch (error) {
-					// a throw here would escape the native prefetch callback instead of reaching the caller
-					return callback(error);
-				}
-				callback(null, results);
-			});
+					callback(null, results);
+				});
+			} catch (error) {
+				callback(error);
+			}
 			return promise;
 		},
 		getSharedBufferForGet(id, options) {
@@ -1022,7 +1039,7 @@ export function addReadMethods(
 			}
 			const doClose = () => {
 				if (this.isRoot) {
-					// reads admitted before close() (async gets, prefetches) still use the read txn
+					// async gets read the shared txn on another thread, and prefetches the env
 					if (outstandingReads > 0) {
 						return new Promise((resolve) =>
 							setTimeout(() => resolve(doClose()), 1),
@@ -1031,7 +1048,7 @@ export function addReadMethods(
 					closeParkedCursors();
 					if (readTxn) {
 						try {
-							readTxn.abort();
+							readTxn.releaseToRenewingCursors();
 						} catch (error) {}
 						readTxn.isDone = true;
 						readTxn = null;
@@ -1040,7 +1057,8 @@ export function addReadMethods(
 					try {
 						env.close();
 					} catch (error) {}
-				} else {
+				} else if (env.address) {
+					// after the root closed, the dbi went with the env
 					closeParkedCursor(this.db);
 					parkedCursorDbs.delete(this.db);
 					this.db.close();
@@ -1086,7 +1104,7 @@ export function addReadMethods(
 					if (readTxn.address == 0) {
 						readTxn = lastReadTxn;
 						if (readTxn.notCurrent) readTxn.notCurrent = false;
-					}
+					} else readTxn.env = env;
 					break;
 				} catch (error) {
 					if (error.message.includes('temporarily')) {
@@ -1146,7 +1164,9 @@ export function makeReusableBuffer(size) {
 
 Txn.prototype.done = function () {
 	this.refCount--;
-	if (this.refCount === 0 && this.notCurrent) {
+	// env.close() freed this txn and its cursors
+	if (!this.env.address) this.isDone = true;
+	else if (this.refCount === 0 && this.notCurrent) {
 		this.abort();
 		this.isDone = true;
 	} else if (

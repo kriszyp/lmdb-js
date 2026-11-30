@@ -2503,6 +2503,70 @@ describe('lmdb-js', function () {
 			);
 			orphaned.return().done.should.equal(true);
 		});
+		it('refuses a snapshot: false iterator resumed after close', async function () {
+			let db = await openWithData('closing-renewing-iterator');
+			let iterator = db.getRange({ snapshot: false })[Symbol.iterator]();
+			iterator.next();
+			await db.close();
+			expect(() => iterator.next()).to.throw(
+				'Can not read from a closed database',
+			);
+			iterator.return().done.should.equal(true);
+		});
+		it('finishes a read txn held across close without touching freed state', async function () {
+			let db = await openWithData('closing-held-txn');
+			let txn = db.useReadTransaction();
+			let renewing = db.getRange({ snapshot: false })[Symbol.iterator]();
+			renewing.next();
+			// the held txn is orphaned at the reset, with only the renewing cursor and this ref on it
+			await delay(5);
+			await db.put('moved', 1);
+			db.get(1);
+			txn.notCurrent.should.equal(true);
+			await db.close();
+			txn.done();
+			expect(() => renewing.next()).to.throw('closed database');
+		});
+		it('closes child databases safely around the root close', async function () {
+			let root = await openWithData('closing-children', { maxDbs: 3 });
+			let child = root.openDB('child');
+			let other = root.openDB('other');
+			for (let i = 0; i < 3; i++) child.put(i, i);
+			await child.flushed;
+			let iterator = child.getRange({})[Symbol.iterator]();
+			iterator.next();
+			await child.close();
+			expect(() => iterator.next()).to.throw();
+			iterator.return();
+			await root.close();
+			await other.close();
+			other.status.should.equal('closed');
+		});
+		it('rejects getMany once close() has begun', async function () {
+			let db = await openWithData('closing-get-many');
+			let closing = db.close();
+			let error = await db.getMany([1]).then(
+				() => null,
+				(error) => error,
+			);
+			error.message.should.equal('Can not read from a closing database');
+			await closing;
+		});
+		it('rejects getAsync when its value can not be decoded', async function () {
+			let root = open({
+				path: path.join(testDirPath, 'get-async-decode-error'),
+				maxDbs: 2,
+			});
+			let raw = root.openDB('values', { encoding: 'binary' });
+			await raw.put('bad', Buffer.from('{not json'));
+			let json = root.openDB('values', { encoding: 'json' });
+			let error = await json.getAsync('bad').then(
+				() => null,
+				(error) => error,
+			);
+			error.should.be.an.instanceof(SyntaxError);
+			await root.close();
+		});
 		it('settles reads admitted before close()', async function () {
 			let db = await openWithData('closing-admitted-reads');
 			let asyncGets = [];

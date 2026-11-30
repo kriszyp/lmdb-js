@@ -51,7 +51,8 @@ int32_t iterateFast(Local<v8::Object> instance, double cwPointer) {
 	DbiWrap* dw = cw->dw;
 	dw->getFast = true;
 	MDB_val key, data;
-	if (dw->ew->env == nullptr)
+	// a closed dbi has no ew, a closed env no env
+	if (dw->ew == nullptr || dw->ew->env == nullptr)
 		return MDB_BAD_TXN;
 	int rc = mdb_cursor_get(cw->cursor, &key, &data, cw->iteratingOp);
 	return cw->returnEntry(rc, key, data);
@@ -62,7 +63,7 @@ void iterateV8(const FunctionCallbackInfo<v8::Value>& info) {
 	DbiWrap* dw = cw->dw;
 	dw->getFast = true;
 	MDB_val key, data;
-	int rc = dw->ew->env == nullptr ? MDB_BAD_TXN :
+	int rc = dw->ew == nullptr || dw->ew->env == nullptr ? MDB_BAD_TXN :
 		mdb_cursor_get(cw->cursor, &key, &data, cw->iteratingOp);
 	info.GetReturnValue().Set(v8::Number::New(isolate, cw->returnEntry(rc, key, data)));
 }
