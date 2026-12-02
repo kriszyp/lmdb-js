@@ -13,7 +13,7 @@ let nativeMethods,
 	dirName = dirname(fileURLToPath(import.meta.url));
 
 import { createRequire } from 'node:module';
-import { createBufferForAddress, fs } from '../native.js';
+import { createBufferForAddress, Cursor, fs } from '../native.js';
 import {
 	ABORT,
 	IF_EXISTS,
@@ -2409,6 +2409,420 @@ describe('lmdb-js', function () {
 			callbackStatus.should.equal('closed');
 			await first;
 			await db.close();
+		});
+	});
+	describe('Reads on a closing environment', function () {
+		async function openWithData(name, options) {
+			let db = open({
+				path: path.join(testDirPath, name),
+				compression: false,
+				...options,
+			});
+			for (let i = 0; i < 20; i++) db.put(i, 'v' + i);
+			await db.flushed;
+			return db;
+		}
+		// close() keeps the environment open until it has drained this write
+		function closeWithPendingWrite(db) {
+			db.put('pending', 1);
+			return db.close();
+		}
+		// long enough for a read txn reset timer armed during close to fire inside the test
+		const settle = () => delay(20);
+		it('refuses new reads once close() begins, without a reset timer firing later', async function () {
+			let db = await openWithData('closing-reads');
+			db.get(1);
+			let closing = closeWithPendingWrite(db);
+			let reads = [
+				() => db.get(2),
+				() => db.getBinary(2),
+				() => db.doesExist(2),
+				() => Array.from(db.getRange({ start: 0, end: 3 })),
+				() => Array.from(db.getKeys()),
+				() => db.getCount(),
+				() => db.useReadTransaction(),
+				() => db.getStats(),
+			];
+			for (let read of reads)
+				expect(read).to.throw('Can not read from a closing database');
+			const rejection = (promise) =>
+				promise.then(
+					() => null,
+					(error) => error.message,
+				);
+			// a prefetch only warms pages, so one started while close() drains is skipped
+			should.not.exist(await db.prefetch([1]));
+			(await rejection(db.getAsync(1))).should.equal(
+				'Can not read from a closing database',
+			);
+			// creating a range is lazy; reading it is what is refused
+			let range = db.getRange({ start: 0, end: 3 });
+			expect(() => Array.from(range)).to.throw('closing database');
+			await Promise.resolve();
+			expect(() => db.get(3)).to.throw('closing database');
+			await new Promise((resolve) => setImmediate(resolve));
+			expect(() => db.get(4)).to.throw(`${db.status} database`);
+			await closing;
+			for (let read of reads)
+				expect(read).to.throw('Can not read from a closed database');
+			(await rejection(db.getAsync(1))).should.equal(
+				'Can not read from a closed database',
+			);
+			(await rejection(db.prefetch([1]))).should.equal(
+				'Can not read from a closed database',
+			);
+			await settle();
+		});
+		it('refuses reads when close() starts with no current read txn', async function () {
+			let db = await openWithData('closing-no-read-txn');
+			let iterator = db.getRange({})[Symbol.iterator]();
+			iterator.next();
+			// the reset orphans the read txn the iterator holds, and returning the iterator frees it
+			await delay(5);
+			iterator.return();
+			let closing = closeWithPendingWrite(db);
+			expect(() => db.get(2)).to.throw('closing database');
+			await closing;
+			await settle();
+		});
+		it('refuses reads on child databases when the root closes', async function () {
+			let root = await openWithData('closing-child', { maxDbs: 2 });
+			let child = root.openDB('child');
+			await child.put(1, 'a');
+			child.get(1).should.equal('a');
+			let closing = closeWithPendingWrite(root);
+			expect(() => child.get(1)).to.throw('closing database');
+			await closing;
+			expect(() => child.get(1)).to.throw('closed database');
+			await settle();
+		});
+		it('lets an iterator started before close() keep reading until the environment closes', async function () {
+			let db = await openWithData('closing-iterator');
+			let iterator = db.getRange({})[Symbol.iterator]();
+			iterator.next().value.key.should.equal(0);
+			let exhausted = db.getRange({ start: 0, end: 2 })[Symbol.iterator]();
+			while (!exhausted.next().done);
+			let closing = closeWithPendingWrite(db);
+			iterator.next().value.key.should.equal(1);
+			await closing;
+			expect(() => iterator.next()).to.throw(
+				'Can not read from a closed database',
+			);
+			iterator.return().done.should.equal(true);
+			exhausted.next().done.should.equal(true);
+			await settle();
+		});
+		it('refuses an iterator on an orphaned read txn after close', async function () {
+			let db = await openWithData('closing-orphaned-iterator');
+			let orphaned = db.getRange({})[Symbol.iterator]();
+			orphaned.next();
+			await delay(5);
+			// a write moves the txn id on, so the next read starts a new txn instead of reusing the orphan
+			await db.put('moved', 1);
+			db.get(1);
+			await db.close();
+			expect(() => orphaned.next()).to.throw(
+				'Can not read from a closed database',
+			);
+			orphaned.return().done.should.equal(true);
+		});
+		it('refuses a snapshot: false iterator resumed after close', async function () {
+			let db = await openWithData('closing-renewing-iterator');
+			let range = db.getRange({ snapshot: false });
+			let finished = 0;
+			range.onDone = () => finished++;
+			let iterator = range[Symbol.iterator]();
+			iterator.next();
+			await db.close();
+			for (let i = 0; i < 2; i++)
+				expect(() => iterator.next()).to.throw(
+					'Can not read from a closed database',
+				);
+			iterator.return().done.should.equal(true);
+			finished.should.equal(1);
+		});
+		it('finishes a range left open across close', async function () {
+			let db = await openWithData('closing-range-on-done');
+			let range = db.getRange({});
+			let finished = 0;
+			range.onDone = () => finished++;
+			let iterator = range[Symbol.iterator]();
+			iterator.next();
+			await db.close();
+			iterator.return();
+			finished.should.equal(1);
+		});
+		it('finishes a read txn held across close without touching freed state', async function () {
+			let db = await openWithData('closing-held-txn');
+			let txn = db.useReadTransaction();
+			let renewing = db.getRange({ snapshot: false })[Symbol.iterator]();
+			renewing.next();
+			// the held txn is orphaned at the reset, with only the renewing cursor and this ref on it
+			await delay(5);
+			await db.put('moved', 1);
+			db.get(1);
+			txn.notCurrent.should.equal(true);
+			await db.close();
+			txn.done();
+			expect(() => renewing.next()).to.throw('closed database');
+		});
+		it('closes child databases safely around the root close', async function () {
+			let root = await openWithData('closing-children', { maxDbs: 3 });
+			let child = root.openDB('child');
+			let other = root.openDB('other');
+			for (let i = 0; i < 3; i++) child.put(i, i);
+			await child.flushed;
+			let iterator = child.getRange({})[Symbol.iterator]();
+			iterator.next();
+			await child.close();
+			expect(() => iterator.next()).to.throw();
+			iterator.next().done.should.equal(true);
+			iterator.return();
+			should.not.exist(child.db.availableCursor);
+			await root.close();
+			await other.close();
+			other.status.should.equal('closed');
+			await other.close();
+			other.status.should.equal('closed');
+		});
+		it('finishes a range whose onDone closes the environment', async function () {
+			let dbPath = path.join(testDirPath, 'closing-from-on-done');
+			let writer = open({ path: dbPath, compression: false });
+			for (let i = 0; i < 5; i++) writer.put(i, i);
+			await writer.flushed;
+			// with no writes of its own, this instance closes synchronously, inside onDone
+			let db = open({ path: dbPath, compression: false });
+			let range = db.getRange({});
+			range.onDone = () => db.close();
+			let iterator = range[Symbol.iterator]();
+			iterator.next();
+			await delay(5);
+			await writer.put('moved', 1);
+			db.get(1);
+			iterator.return();
+			db.status.should.equal('closed');
+			await writer.close();
+		});
+		it('finishes a renewal whose onDone closes the environment and throws', async function () {
+			let dbPath = path.join(testDirPath, 'closing-from-throwing-on-done');
+			let writer = open({ path: dbPath, compression: false });
+			for (let i = 0; i < 5; i++) writer.put(i, i);
+			await writer.flushed;
+			let db = open({ path: dbPath, compression: false });
+			let range = db.getRange({ snapshot: false });
+			range.onDone = () => {
+				db.close();
+				throw new Error('from onDone');
+			};
+			let iterator = range[Symbol.iterator]();
+			iterator.next();
+			// a held ref keeps the txn orphaned, rather than released, at the reset
+			let txn = db.useReadTransaction();
+			await delay(5);
+			await writer.put('moved', 1);
+			expect(() => iterator.next()).to.throw('from onDone');
+			db.status.should.equal('closed');
+			txn.done();
+			await writer.close();
+		});
+		it('still reports an extra done() on a txn held across close', async function () {
+			let db = await openWithData('closing-extra-done');
+			let txn = db.useReadTransaction();
+			await delay(5);
+			await db.put('moved', 1);
+			db.get(1);
+			txn.notCurrent.should.equal(true);
+			await db.close();
+			txn.done();
+			expect(() => txn.done()).to.throw('more times than it was used');
+		});
+		it('fails a deferred range first stepped inside a write transaction', async function () {
+			let db = await openWithData('deferred-range-write-txn');
+			for (let _ of db.getRange({}));
+			let iterator = db.getRange({})[Symbol.iterator]();
+			expect(() => db.transactionSync(() => iterator.next())).to.throw();
+			iterator.return();
+			await db.close();
+		});
+		it('refuses a read whose begin-transaction listener closes the environment', async function () {
+			let dbPath = path.join(testDirPath, 'closing-in-begin-transaction');
+			let writer = open({ path: dbPath, compression: false });
+			writer.put(1, 'v1');
+			await writer.flushed;
+			// with no writes of its own, this instance closes synchronously, inside the listener
+			let db = open({ path: dbPath, compression: false });
+			let fired = false;
+			db.addListener('begin-transaction', () => {
+				if (fired) return;
+				fired = true;
+				db.close();
+			});
+			expect(() => db.get(1)).to.throw('Can not read from a closed database');
+			db.status.should.equal('closed');
+			await writer.close();
+		});
+		it('refuses a prefetch whose key encoder closes the environment', async function () {
+			let dbPath = path.join(testDirPath, 'closing-in-prefetch-encoder');
+			let writer = open({ path: dbPath, compression: false });
+			writer.put(1, 'v1');
+			await writer.flushed;
+			let closeOnEncode = false;
+			let encoded = 0;
+			let db = open({
+				path: dbPath,
+				compression: false,
+				keyEncoder: {
+					writeKey(key, target, start) {
+						encoded++;
+						if (closeOnEncode) {
+							closeOnEncode = false;
+							db.close();
+						}
+						return orderedBinaryEncoder.writeKey(key, target, start);
+					},
+					readKey: orderedBinaryEncoder.readKey,
+				},
+			});
+			closeOnEncode = true;
+			let error = await db.prefetch([1, 2]).then(
+				() => null,
+				(error) => error,
+			);
+			error.message.should.equal('Can not read from a closed database');
+			db.status.should.equal('closed');
+			let encodedBefore = encoded;
+			error = await db.prefetch([3]).then(
+				() => null,
+				(error) => error,
+			);
+			error.message.should.equal('Can not read from a closed database');
+			encoded.should.equal(encodedBefore);
+			await writer.close();
+		});
+		it('does not hang close() after an async read fails to queue', async function () {
+			let db = await openWithData('closing-async-read-failure');
+			let failed = false;
+			try {
+				await db.getAsync('x'.repeat(5000));
+			} catch (error) {
+				failed = true;
+			}
+			failed.should.equal(true);
+			await db.close();
+		});
+		it('does not hang close() when releasing a failed async read throws', async function () {
+			let db = await openWithData('closing-failed-read-release');
+			await db.put('moved', 1);
+			let txn = db.useReadTransaction();
+			await db.put('moved', 2);
+			db.get(1);
+			txn.done();
+			try {
+				await db.getAsync('x'.repeat(5000), { transaction: txn });
+			} catch (error) {}
+			await db.close();
+		});
+		it('fails a reused cursor whose read txn ended before its first step', async function () {
+			let root = await openWithData('ended-txn-reused-cursor', { maxDbs: 2 });
+			for (let _ of root.getRange({}));
+			let iterator = root.getRange({})[Symbol.iterator]();
+			await delay(5);
+			await root.put('moved', 1);
+			root.get(1);
+			// opening a database commits the read txn that was current
+			root.openDB('other');
+			expect(() => iterator.next()).to.throw();
+			iterator.return();
+			await root.close();
+		});
+		it('lets a write callback that close() drains read with getMany', async function () {
+			let db = await openWithData('closing-get-many-in-write-txn');
+			let values = db.transaction(() => db.getMany([1, 2]));
+			let closing = db.close();
+			(await values).should.deep.equal(['v1', 'v2']);
+			await closing;
+		});
+		it('rejects getMany once close() has begun', async function () {
+			let db = await openWithData('closing-get-many');
+			let calls = 0;
+			expect(() =>
+				db.getMany([], () => {
+					calls++;
+					throw new Error('from the callback');
+				}),
+			).to.throw('from the callback');
+			calls.should.equal(1);
+			let closing = db.close();
+			(await db.getMany([])).should.deep.equal([]);
+			let error = await db.getMany([1]).then(
+				() => null,
+				(error) => error,
+			);
+			error.message.should.equal('Can not read from a closing database');
+			await closing;
+		});
+		it('rejects getAsync when its value can not be decoded', async function () {
+			let root = open({
+				path: path.join(testDirPath, 'get-async-decode-error'),
+				maxDbs: 2,
+			});
+			let raw = root.openDB('values', { encoding: 'binary' });
+			await raw.put('bad', Buffer.from('{not json'));
+			let json = root.openDB('values', { encoding: 'json' });
+			let error = await json.getAsync('bad').then(
+				() => null,
+				(error) => error,
+			);
+			error.should.be.an.instanceof(SyntaxError);
+			await root.close();
+		});
+		it('settles reads admitted before close()', async function () {
+			let db = await openWithData('closing-admitted-reads');
+			let asyncGets = [];
+			for (let i = 0; i < 20; i++) asyncGets.push(db.getAsync(i));
+			let scanned = db.transaction(
+				() => Array.from(db.getKeys({ start: 0, end: 100 })).length,
+			);
+			// its gets run after the prefetch, once close() has begun
+			let manyError = db.getMany([1, 2, 3]).then(
+				() => null,
+				(error) => error,
+			);
+			let closing = db.close();
+			(await Promise.all(asyncGets)).should.deep.equal(
+				Array.from({ length: 20 }, (_, i) => 'v' + i),
+			);
+			(await scanned).should.equal(20);
+			(await manyError).message.should.equal(
+				'Can not read from a closing database',
+			);
+			await closing;
+			await settle();
+		});
+		it('keeps resetReadTxn harmless while close() drains writes', async function () {
+			let db = await openWithData('closing-reset');
+			db.get(1);
+			let closing = closeWithPendingWrite(db);
+			db.resetReadTxn();
+			await closing;
+			db.resetReadTxn();
+			let reopened = open({
+				path: path.join(testDirPath, 'closing-reset'),
+				compression: false,
+			});
+			reopened.get('pending').should.equal(1);
+			await reopened.close();
+			await settle();
+		});
+		it('does not renew an ended read txn for a native read without an explicit txn', async function () {
+			let db = await openWithData('ended-read-txn');
+			db.get(1);
+			db._commitReadTxn();
+			expect(() => new Cursor(db.db, 0)).to.throw();
+			expect(() => db.db.stat()).to.throw();
+			db.get(1).should.equal('v1');
+			await db.close();
+			expect(() => new Cursor(db.db, 0)).to.throw();
 		});
 	});
 	describe('Close releases the environment', function () {

@@ -62,6 +62,24 @@ export function addReadMethods(
 		asSafeBuffer = false;
 	let renewId = 1;
 	let outstandingReads = 0;
+	// once the root close() begins, no read may take or renew the shared read txn: close() owns it
+	let closing = false;
+	function closedError() {
+		return new Error(
+			`Can not read from a ${env.address ? 'closing' : 'closed'} database`,
+		);
+	}
+	// a prefetch only warms pages, so one started once close() begins is skipped rather than
+	// extending the drain
+	function skipPrefetch(callback) {
+		let error = env.address ? null : closedError();
+		if (callback) return callback(error);
+		return error ? Promise.reject(error) : Promise.resolve();
+	}
+	function iterationError(rc) {
+		if (!env.address) throw closedError();
+		lmdbError(rc);
+	}
 	// mdb_cursor_close reads the cursor's txn (and, when remapping, its pages), so a parked cursor is
 	// closed before its read txn is orphaned or freed, or reset under remapping
 	const parkedCursorDbs = new Set();
@@ -159,39 +177,51 @@ export function addReadMethods(
 				env.writeTxn ||
 				(options && options.transaction) ||
 				(readTxnRenewed ? readTxn : renewReadTxn(this));
-			txn.refCount = (txn.refCount || 0) + 1;
-			outstandingReads++;
 			if (!txn.address) {
 				throw new Error('Invalid transaction, it has no address');
 			}
-			let address = recordReadInstruction(
-				txn.address,
-				this.db.dbi,
-				id,
-				this.writeKey,
-				maxKeySize,
-				(rc, bufferId, offset, size) => {
-					if (rc && rc !== 1) callback(lmdbError(rc));
-					outstandingReads--;
-					let buffer = mmaps[bufferId];
-					if (!buffer) {
-						buffer = mmaps[bufferId] = getSharedBuffer(bufferId, env.address);
-					}
-					//console.log({bufferId, offset, size})
-					if (buffer.isSharedMap) {
-						// using LMDB shared memory
-						// TODO: We may want explicit support for clearing aborting the transaction on the next event turn,
-						// but for now we are relying on the GC to cleanup transaction for larger blocks of memory
-						let bytes = new Uint8Array(buffer, offset, size);
-						bytes.txn = txn;
-						callback(bytes, 0, size);
-					} else {
-						// using copied memory
-						txn.done(); // decrement and possibly abort
-						callback(buffer, offset, size);
-					}
-				},
-			);
+			txn.refCount = (txn.refCount || 0) + 1;
+			outstandingReads++;
+			let address;
+			try {
+				address = recordReadInstruction(
+					txn.address,
+					this.db.dbi,
+					id,
+					this.writeKey,
+					maxKeySize,
+					(rc, bufferId, offset, size) => {
+						// before a failure throws: close() waits for this count to drain
+						outstandingReads--;
+						if (rc && rc !== 1) callback(lmdbError(rc));
+						let buffer = mmaps[bufferId];
+						if (!buffer) {
+							buffer = mmaps[bufferId] = getSharedBuffer(bufferId, env.address);
+						}
+						//console.log({bufferId, offset, size})
+						if (buffer.isSharedMap) {
+							// using LMDB shared memory
+							// TODO: We may want explicit support for clearing aborting the transaction on the next event turn,
+							// but for now we are relying on the GC to cleanup transaction for larger blocks of memory
+							let bytes = new Uint8Array(buffer, offset, size);
+							bytes.txn = txn;
+							callback(bytes, 0, size);
+						} else {
+							// using copied memory
+							txn.done(); // decrement and possibly abort
+							callback(buffer, offset, size);
+						}
+					},
+				);
+			} catch (error) {
+				// such as an oversized key: no read was queued, and close() waits for this count
+				outstandingReads--;
+				try {
+					if (txn.done) txn.done();
+					else txn.refCount--;
+				} catch (releaseError) {}
+				throw error;
+			}
 			if (address) {
 				startRead(address, () => {
 					resolveReads();
@@ -199,27 +229,42 @@ export function addReadMethods(
 			}
 		},
 		getAsync(id, options, callback) {
-			let promise;
-			if (!callback) promise = new Promise((resolve) => (callback = resolve));
-			this.getBFAsync(id, options, (buffer, offset, size) => {
-				if (this.useVersions) {
-					// TODO: And get the version
-					offset += 8;
-					size -= 8;
-				}
-				let bytes = new Uint8Array(buffer, offset, size);
-				let value;
-				if (this.decoder) {
-					// the decoder potentially uses the data from the buffer in the future and needs a stable buffer
-					value = bytes && this.decoder.decode(bytes);
-				} else if (this.encoding == 'binary') {
-					value = bytes;
-				} else {
-					value = Buffer.prototype.utf8Slice.call(bytes, 0, size);
-					if (this.encoding == 'json' && value) value = JSON.parse(value);
-				}
-				callback(value);
-			});
+			let promise, reject;
+			if (!callback)
+				promise = new Promise((resolve, rejectPromise) => {
+					callback = resolve;
+					reject = rejectPromise;
+				});
+			try {
+				this.getBFAsync(id, options, (buffer, offset, size) => {
+					if (this.useVersions) {
+						// TODO: And get the version
+						offset += 8;
+						size -= 8;
+					}
+					let bytes = new Uint8Array(buffer, offset, size);
+					let value;
+					try {
+						if (this.decoder) {
+							// the decoder potentially uses the data from the buffer in the future and needs a stable buffer
+							value = bytes && this.decoder.decode(bytes);
+						} else if (this.encoding == 'binary') {
+							value = bytes;
+						} else {
+							value = Buffer.prototype.utf8Slice.call(bytes, 0, size);
+							if (this.encoding == 'json' && value) value = JSON.parse(value);
+						}
+					} catch (error) {
+						// a throw here would escape the native read completion
+						if (reject) return reject(error);
+						throw error;
+					}
+					callback(value);
+				});
+			} catch (error) {
+				if (!reject) throw error;
+				reject(error);
+			}
 			return promise;
 		},
 		retain(data, options) {
@@ -599,8 +644,8 @@ export function addReadMethods(
 					try {
 						if (cursor) finishCursor();
 						let txnAddress;
-						txn = options.transaction;
-						if (txn) {
+						if (options.transaction) {
+							txn = options.transaction;
 							if (txn.isDone)
 								throw new Error(
 									'Can not iterate on range with transaction that is already' +
@@ -639,7 +684,7 @@ export function addReadMethods(
 							(txn.renewingCursors || (txn.renewingCursors = new Set())).add(cursor);
 						}
 					} catch (error) {
-						if (cursor) {
+						if (cursor && env.address) {
 							try {
 								cursor.close();
 							} catch (error) {}
@@ -656,9 +701,7 @@ export function addReadMethods(
 					return count;
 				}
 				function position(offset) {
-					if (!env.address) {
-						throw new Error('Can not iterate on a closed database');
-					}
+					if (!env.address) throw closedError();
 					let keySize =
 						currentKey === undefined
 							? 0
@@ -739,8 +782,21 @@ export function addReadMethods(
 				}
 
 				function finishCursor() {
-					if (!cursor || txn.isDone) return;
-					if (iterable.onDone) iterable.onDone();
+					if (!cursor) return;
+					if (iterable.onDone && !(txn.isDone && env.address)) {
+						// onDone may finish this range itself, or close the env
+						try {
+							iterable.onDone();
+						} finally {
+							if (closing && !env.address) cursor = null;
+						}
+						if (!cursor) return;
+					}
+					// ending a txn closes its cursors, and env.close() frees both
+					if (txn.isDone || (closing && !env.address)) {
+						cursor = null;
+						return;
+					}
 					if (cursorRenewId) {
 						txn.renewingRefCount--;
 						txn.renewingCursors?.delete(cursor);
@@ -755,7 +811,11 @@ export function addReadMethods(
 						txn.isDone = true;
 					}
 					if (!txn.isDone) {
-						if (db.availableCursor || txn != readTxn) {
+						if (
+							db.availableCursor ||
+							txn != readTxn ||
+							store.status !== 'open'
+						) {
 							cursor.close();
 						} else {
 							// try to reuse it
@@ -785,8 +845,10 @@ export function addReadMethods(
 							keySize = position(options.offset);
 						} else keySize = iterate(cursorAddress);
 						if (keySize <= 0 || count++ >= limit) {
-							if (keySize < -30700 && keySize !== -30798) lmdbError(keySize);
+							// before raising: for...of does not call return() when next() throws
 							finishCursor();
+							if (keySize < -30700 && keySize !== -30798)
+								iterationError(keySize);
 							return ITERATOR_DONE;
 						}
 						if (!valuesForKey) {
@@ -893,12 +955,20 @@ export function addReadMethods(
 			let promise = callback
 				? undefined
 				: new Promise(
-						(resolve) => (callback = (error, results) => resolve(results)),
+						(resolve, reject) =>
+							(callback = (error, results) =>
+								error ? reject(error) : resolve(results)),
 					);
-			this.prefetch(keys, () => {
+			this.prefetch(keys, (error) => {
+				if (error) return callback(error);
 				let results = new Array(keys.length);
-				for (let i = 0, l = keys.length; i < l; i++) {
-					results[i] = get.call(this, keys[i]);
+				try {
+					for (let i = 0, l = keys.length; i < l; i++) {
+						results[i] = get.call(this, keys[i]);
+					}
+				} catch (error) {
+					// a throw here would escape the native prefetch callback
+					return callback(error);
 				}
 				callback(null, results);
 			});
@@ -953,6 +1023,7 @@ export function addReadMethods(
 					return;
 				} else return Promise.resolve();
 			}
+			if (closing) return skipPrefetch(callback);
 			let buffers = [];
 			let startPosition;
 			let bufferHolder = {};
@@ -983,6 +1054,7 @@ export function addReadMethods(
 			}
 			saveKey(undefined, this.writeKey, bufferHolder, maxKeySize);
 			saveReferenceToBuffer();
+			if (closing) return skipPrefetch(callback); // a key encoder can call close()
 			outstandingReads++;
 			prefetch(this.dbAddress, startPosition, (error) => {
 				outstandingReads--;
@@ -994,9 +1066,6 @@ export function addReadMethods(
 		},
 		useReadTransaction() {
 			let txn = readTxnRenewed ? readTxn : renewReadTxn(this);
-			if (!txn.use) {
-				throw new Error('Can not use read transaction from a closed database');
-			}
 			// because the renew actually happens lazily in read operations, renew needs to be explicit
 			// here in order to actually secure a real read transaction. Try to only do it if necessary;
 			// once it has a refCount, it should be good to go
@@ -1006,38 +1075,33 @@ export function addReadMethods(
 			return txn;
 		},
 		close(callback) {
+			if (!this.isRoot && this.status === 'closed') {
+				if (callback) callback();
+				return Promise.resolve();
+			}
 			this.status = 'closing';
 			let txnPromise;
 			if (this.isRoot) {
-				// if it is root, we need to abort and/or wait for transactions to finish
-				closeParkedCursors();
-				if (readTxn) {
-					try {
-						readTxn.abort();
-					} catch (error) {}
-				} else readTxn = {};
-				readTxn.isDone = true;
-				Object.defineProperty(readTxn, 'renew', {
-					value: () => {
-						throw new Error('Can not read from a closed database');
-					},
-					configurable: true,
-				});
-				Object.defineProperty(readTxn, 'use', {
-					value: () => {
-						throw new Error('Can not read from a closed database');
-					},
-					configurable: true,
-				});
+				closing = true;
+				clearTimeout(readTxnRenewed);
 				readTxnRenewed = null;
 				txnPromise = this._endWrites && this._endWrites();
 			}
 			const doClose = () => {
 				if (this.isRoot) {
+					// async gets read the shared txn on another thread, and prefetches the env
 					if (outstandingReads > 0) {
 						return new Promise((resolve) =>
 							setTimeout(() => resolve(doClose()), 1),
 						);
+					}
+					closeParkedCursors();
+					if (readTxn) {
+						try {
+							readTxn.releaseToRenewingCursors();
+						} catch (error) {}
+						readTxn.isDone = true;
+						readTxn = null;
 					}
 					env.address = 0;
 					try {
@@ -1074,9 +1138,7 @@ export function addReadMethods(
 		return new Uint8Array(buffer, offset, size);
 	}
 	function renewReadTxn(store) {
-		if (!env.address) {
-			throw new Error('Can not renew a transaction from a closed database');
-		}
+		if (closing) throw closedError();
 		if (!readTxn) {
 			let retries = 0;
 			let waitArray;
@@ -1091,7 +1153,7 @@ export function addReadMethods(
 					if (readTxn.address == 0) {
 						readTxn = lastReadTxn;
 						if (readTxn.notCurrent) readTxn.notCurrent = false;
-					}
+					} else readTxn.env = env;
 					break;
 				} catch (error) {
 					if (error.message.includes('temporarily')) {
@@ -1106,6 +1168,7 @@ export function addReadMethods(
 		// lmdb native read/call so as to avoid an extra native call
 		readTxnRenewed = setTimeout(resetReadTxn, 0);
 		store.emit('begin-transaction');
+		if (closing) throw closedError(); // begin-transaction listeners can call close()
 		return readTxn;
 	}
 	function resetReadTxn() {
@@ -1151,21 +1214,21 @@ export function makeReusableBuffer(size) {
 
 Txn.prototype.done = function () {
 	this.refCount--;
-	if (this.refCount === 0 && this.notCurrent) {
+	if (this.refCount < 0)
+		throw new Error('Can not finish a transaction more times than it was used');
+	if (!this.notCurrent) return;
+	if (!this.env.address) {
+		// env.close() freed this orphan and its cursors
+		this.isDone = true;
+	} else if (this.refCount === 0) {
 		this.abort();
 		this.isDone = true;
-	} else if (
-		this.notCurrent &&
-		!this.isDone &&
-		this.refCount > 0 &&
-		this.refCount === (this.renewingRefCount || 0)
-	) {
+	} else if (!this.isDone && this.refCount === (this.renewingRefCount || 0)) {
 		// The only remaining refs on this orphaned snapshot are renewing (snapshot:false)
 		// cursors, which don't need a stable snapshot. Release it now rather than letting
 		// them pin it until they next iterate (they may be suspended across an await).
 		this.releaseToRenewingCursors();
-	} else if (this.refCount < 0)
-		throw new Error('Can not finish a transaction more times than it was used');
+	}
 };
 // Release the read snapshot held by an orphaned/reset txn whose only attached refs are renewing
 // (snapshot:false) cursors. Close those cursors first — aborting a txn with attached open cursors

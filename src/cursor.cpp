@@ -131,16 +131,14 @@ int32_t CursorWrap::doPosition(uint32_t offset, uint32_t keySize, uint64_t endKe
 	//char* keyBuffer = dw->ew->keyBuffer;
 	MDB_val key, data;
 	int rc;
-	if (dw->ew->env == nullptr) {
+	if (dw->ew == nullptr || dw->ew->env == nullptr) {
 		return MDB_BAD_TXN;
 	}
 	if (flags & RENEW_CURSOR) { // TODO: check the txn_id to determine if we need to renew
 		rc = mdb_cursor_renew(txn = dw->ew->getReadTxn(), cursor);
-		if (rc) {
-			if (rc > 0)
-				rc = -rc;
-			return rc;
-		}
+		// such as EINVAL with no read txn or with a write txn: an error code above -30700 reads as an empty range
+		if (rc)
+			return MDB_BAD_TXN;
 	}
 	if (endKeyAddress) {
 		uint32_t* keyBuffer = (uint32_t*) endKeyAddress;
@@ -306,7 +304,7 @@ NAPI_FUNCTION(iterate) {
     CursorWrap* cw = (CursorWrap*) i64;
 	MDB_val key, data;
 	int rc;
-	if (cw->dw->ew->env == nullptr) rc = MDB_BAD_TXN;
+	if (cw->dw->ew == nullptr || cw->dw->ew->env == nullptr) rc = MDB_BAD_TXN;
 	else
 		rc = mdb_cursor_get(cw->cursor, &key, &data, cw->iteratingOp);
 	RETURN_INT32(cw->returnEntry(rc, key, data));
@@ -317,7 +315,7 @@ int32_t iterateFFI(double cwPointer) {
 	DbiWrap* dw = cw->dw;
 	dw->getFast = true;
 	MDB_val key, data;
-	if (cw->dw->ew->env == nullptr)
+	if (cw->dw->ew == nullptr || cw->dw->ew->env == nullptr)
 		return MDB_BAD_TXN;
 	int rc = mdb_cursor_get(cw->cursor, &key, &data, cw->iteratingOp);
 	return cw->returnEntry(rc, key, data);

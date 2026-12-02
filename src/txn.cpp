@@ -125,6 +125,9 @@ void TxnWrap::removeFromEnvWrap() {
 			if (it != ew->readTxns.end()) {
 				ew->readTxns.erase(it);
 			}
+			// getReadTxn renews currentReadTxn for reads without an explicit txn, so it must not outlive the txn
+			if (ew->currentReadTxn == this->txn)
+				ew->currentReadTxn = nullptr;
 		}
 		this->ew = nullptr;
 	}
