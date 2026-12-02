@@ -443,11 +443,23 @@ export function addReadMethods(
 			return sharedBuffer;
 		},
 
-		attemptLock(id, version, callback) {
+		_writeLockKey(id, version) {
 			if (!env.address) throw new Error('Can not operate on a closed database');
-			keyBytes.dataView.setUint32(0, this.db.dbi);
-			keyBytes.dataView.setFloat64(4, version);
-			let keySize = this.writeKey(id, keyBytes, 12);
+			let dataView = keyBytes.dataView;
+			dataView.setUint32(0, this.db.dbi);
+			if (version === undefined) {
+				// The lock key is compared byte-for-byte, so an unversioned lock needs fixed bytes:
+				// setFloat64(undefined) writes NaN, and V8 (Node 26.14) picks different NaN bit
+				// patterns for it depending on JIT tier, so an unlock can miss its own lock.
+				// These are the canonical NaN bytes, which earlier versions wrote here.
+				dataView.setUint32(4, 0x7ff80000);
+				dataView.setUint32(8, 0);
+			} else dataView.setFloat64(4, version);
+			return this.writeKey(id, keyBytes, 12);
+		},
+
+		attemptLock(id, version, callback) {
+			let keySize = this._writeLockKey(id, version);
 			return attemptLock(env.address, keySize, callback);
 		},
 
@@ -457,10 +469,7 @@ export function addReadMethods(
 		},
 
 		unlock(id, version, onlyCheck) {
-			if (!env.address) throw new Error('Can not operate on a closed database');
-			keyBytes.dataView.setUint32(0, this.db.dbi);
-			keyBytes.dataView.setFloat64(4, version);
-			let keySize = this.writeKey(id, keyBytes, 12);
+			let keySize = this._writeLockKey(id, version);
 			return unlock(env.address, keySize, onlyCheck);
 		},
 		hasLock(id, version) {

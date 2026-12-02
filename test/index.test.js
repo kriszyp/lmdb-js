@@ -1623,6 +1623,15 @@ describe('lmdb-js', function () {
 				should.equal(db.hasLock(3.2, 55555), false);
 			});
 
+			it('tryLock/unlock without a version stay paired as they are optimized', function () {
+				// enough calls for V8 to tier the lock functions up through its JIT tiers
+				for (let i = 0; i < 20000; i++) {
+					should.equal(db.tryLock('unversioned'), true);
+					should.equal(db.unlock('unversioned'), true);
+				}
+				should.equal(db.hasLock('unversioned'), false);
+			});
+
 			it('lock/unlock with worker', async function () {
 				let listener_called = 0;
 				should.equal(
