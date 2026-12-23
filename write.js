@@ -210,7 +210,7 @@ export function addWriteMethods(
 					enqueuedEventTurnBatch = null;
 					batchDepth--;
 					finishBatch();
-					if (writeBatchStart) writeBatchStart(); // TODO: When we support delay start of batch, optionally don't delay this
+					if (writeBatchStart) startBatch(); // TODO: When we support delay start of batch, optionally don't delay this
 				});
 				commitPromise = null; // reset the commit promise, can't know if it is really a new transaction prior to finishWrite being called
 				flushPromise = null;
@@ -373,7 +373,7 @@ export function addWriteMethods(
 					outstandingBatchCount += 1 + (valueSize >> 12);
 					if (outstandingBatchCount > batchStartThreshold) {
 						outstandingBatchCount = 0;
-						writeBatchStart();
+						startBatch();
 						writeBatchStart = null;
 					}
 				}
@@ -458,6 +458,13 @@ export function addWriteMethods(
 				}
 				if (commitPromise) {
 					if (!resolution.flag) resolution.flag = NO_RESOLVE;
+					if (commitPromise.isInternal) {
+						// give callers their own promise, so that they are still told if they don't handle a failure
+						let flushed = commitPromise.flushed;
+						commitPromise = commitPromise.then();
+						if (separateFlushed)
+							commitPromise.flushed = overlappingSync ? flushed : commitPromise;
+					}
 				} else {
 					commitPromise = new Promise((resolve, reject) => {
 						let meta = resolution.meta || (resolution.meta = {});
@@ -527,6 +534,17 @@ export function addWriteMethods(
 			}
 		});
 		startAddress = 0;
+	}
+
+	// Start a delayed batch. If that creates a commit promise, no caller has it, so a failed commit must not leave it as an
+	// unhandled rejection.
+	function startBatch() {
+		let previousCommit = commitPromise;
+		let promise = writeBatchStart();
+		if (promise && promise !== previousCommit) {
+			promise.isInternal = true;
+			promise.catch(() => {});
+		}
 	}
 
 	function queueCommitResolution(resolution) {
@@ -617,6 +635,8 @@ export function addWriteMethods(
 				(resolve, reject) => (rejectFunction = reject),
 			);
 			commitRejectPromise.reject = rejectFunction;
+			// callers may ignore error.commitError; handle it so that does not become an unhandled rejection
+			commitRejectPromise.catch(() => {});
 		}
 		do {
 			if (uncommittedResolution.meta && uncommittedResolution.meta.reject) {

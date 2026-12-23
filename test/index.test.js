@@ -2875,6 +2875,67 @@ describe('lmdb-js', function () {
 			await copy.close();
 		});
 	});
+	describe('Failed commit', function () {
+		let db, dropped, unhandled;
+		let onUnhandled = (error) => unhandled.push(error.message);
+		beforeEach(async function () {
+			db = open({ path: path.join(testDirPath, 'failed-commit') });
+			dropped = db.openDB('dropped');
+			await dropped.put('key', 'value');
+			// writing to a dropped database fails the whole commit
+			dropped.dropSync();
+			unhandled = [];
+			process.on('unhandledRejection', onUnhandled);
+		});
+		afterEach(async function () {
+			process.removeListener('unhandledRejection', onUnhandled);
+			// close() waits on the last commit's flush, so follow the failed one with a good one
+			await db.put('key', 'value');
+			await db.close();
+		});
+		let rejection = (promise) =>
+			promise.then(
+				() => expect.fail('should have rejected'),
+				(error) => error,
+			);
+		it('leaves no unhandled rejection when the write is handled', async function () {
+			let error = await rejection(dropped.put('key', 'value'));
+			error.message.should.equal('Commit failed (see commitError for details)');
+			await delay(50);
+			unhandled.should.deep.equal([]);
+			// the underlying error is still available to callers that want it
+			(await rejection(error.commitError)).should.be.an('error');
+		});
+		it('leaves no unhandled rejection when a conditional write is handled', async function () {
+			await rejection(dropped.put('key', 'value', { noOverwrite: true }));
+			await delay(50);
+			unhandled.should.deep.equal([]);
+		});
+		it('leaves no unhandled rejection when a large conditional write starts the batch', async function () {
+			let value = 'x'.repeat(8000000);
+			await rejection(dropped.put('key', value, { noOverwrite: true }));
+			await delay(50);
+			unhandled.should.deep.equal([]);
+		});
+		it('leaves no unhandled rejection when a large write inside a condition starts the batch', async function () {
+			let value = 'x'.repeat(8000000);
+			await rejection(
+				db.ifNoExists('missing', () => {
+					dropped.put('key', value);
+				}),
+			);
+			await delay(50);
+			unhandled.should.deep.equal([]);
+		});
+		it('still reports a write that is not handled', async function () {
+			let value = 'x'.repeat(8000000);
+			let handled = rejection(dropped.put('key', value, { noOverwrite: true }));
+			dropped.put('key2', 'value');
+			await handled;
+			await delay(50);
+			unhandled.should.include('Commit failed (see commitError for details)');
+		});
+	});
 	describe('User shared buffers on a closed database', function () {
 		it('getUserSharedBuffer throws instead of faulting', async function () {
 			let db = open({
